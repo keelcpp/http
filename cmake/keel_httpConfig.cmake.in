@@ -4,4 +4,7 @@ include(CMakeFindDependencyMacro)
 find_dependency(keel)
 
 include("${CMAKE_CURRENT_LIST_DIR}/keel_httpTargets.cmake")
+if(TARGET keel::keel_http AND NOT TARGET keel::http)
+    add_library(keel::http ALIAS keel::keel_http)
+endif()
 check_required_components(keel_http)
