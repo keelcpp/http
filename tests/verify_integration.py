@@ -240,6 +240,9 @@ def make_handler(state: SharedState, is_secondary: bool = False):
             body = self._read_body()
             self._send(200, self._echo_info("DELETE", body))
 
+        def do_OPTIONS(self):
+            self._send(204, b"", headers=[("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")], send_body=False)
+
     return TestHandler
 
 

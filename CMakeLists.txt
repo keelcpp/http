@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(keel_http VERSION 0.2.0 LANGUAGES CXX)
+project(keel_http VERSION 1.0.0 LANGUAGES CXX)
 
 option(KEEL_HTTP_NO_EXCEPTIONS_RTTI "Compile keel_http without C++ exceptions and RTTI" OFF)
 option(KEEL_HTTP_BUILD_TESTS "Build keel_http unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
@@ -20,7 +20,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        4b37783925fe7af7a64daaff90f268df267fbbf3
+        GIT_TAG        cb3ae76d5e77343d164c51ddd2240ed1b891df9c
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -74,6 +74,10 @@ else()
     endif()
 endif()
 
+if(KEEL_HTTP_BUILD_TESTS)
+    enable_testing()
+endif()
+
 if(COMMAND keel_enforce_guidelines)
     keel_enforce_guidelines(keel_http
         SCOPE ALL
@@ -86,7 +90,6 @@ if(COMMAND keel_enforce_guidelines)
     )
 endif()
 
-# Install & package support (`find_package(keel_http)`)
 include(CMakePackageConfigHelpers)
 install(TARGETS keel_http EXPORT keel_httpTargets
     ARCHIVE DESTINATION lib
@@ -116,8 +119,6 @@ install(FILES
 )
 
 if(KEEL_HTTP_BUILD_TESTS)
-    enable_testing()
-
     add_executable(test_http tests/test_http.cpp)
     target_link_libraries(test_http PRIVATE keel::http)
     if(MSVC)
@@ -135,4 +136,27 @@ if(KEEL_HTTP_BUILD_TESTS)
     endif()
 
     add_test(NAME test_http COMMAND test_http)
+
+    string(REPLACE ";" "|" KEEL_STD_INC_JOINED "${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}")
+    get_target_property(KEEL_CORE_INC_DIRS keel::keel INTERFACE_INCLUDE_DIRECTORIES)
+    set(KEEL_DEP_INC_LIST "")
+    foreach(INC_ENTRY IN LISTS KEEL_CORE_INC_DIRS)
+        string(REGEX REPLACE "^\\$<BUILD_INTERFACE:(.+)>$" "\\1" CLEAN_INC "${INC_ENTRY}")
+        if(EXISTS "${CLEAN_INC}")
+            list(APPEND KEEL_DEP_INC_LIST "${CLEAN_INC}")
+        endif()
+    endforeach()
+    string(REPLACE ";" "|" KEEL_DEP_INC_JOINED "${KEEL_DEP_INC_LIST}")
+
+    add_test(
+        NAME test_header_purity
+        COMMAND ${CMAKE_COMMAND}
+            "-DKEEL_INCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-DKEEL_DEP_INC_DIRS=${KEEL_DEP_INC_JOINED}"
+            "-DCOMPILER_PATH=${CMAKE_CXX_COMPILER}"
+            "-DCOMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+            "-DSTD_INC_DIRS=${KEEL_STD_INC_JOINED}"
+            "-DCMAKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckHeaderPurity.cmake"
+    )
 endif()
