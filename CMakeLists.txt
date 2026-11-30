@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(keel_http VERSION 1.0.0 LANGUAGES CXX)
 
 option(KEEL_HTTP_NO_EXCEPTIONS_RTTI "Compile keel_http without C++ exceptions and RTTI" OFF)
@@ -20,7 +20,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        cb3ae76d5e77343d164c51ddd2240ed1b891df9c
+        GIT_TAG        [main 09b2db0] Standardize keel core API 1.0  16 files changed, 202 insertions(+), 229 deletions(-) PUSHED keel -> 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -45,6 +45,7 @@ target_include_directories(keel_http PUBLIC
 
 target_link_libraries(keel_http PUBLIC keel::keel)
 
+set(KEEL_HTTP_LINKED_CURL OFF)
 if(WIN32)
     target_link_libraries(keel_http PUBLIC winhttp)
 elseif(EMSCRIPTEN)
@@ -54,6 +55,7 @@ else()
     target_link_libraries(keel_http PUBLIC Threads::Threads)
     find_package(CURL QUIET)
     if(CURL_FOUND)
+        set(KEEL_HTTP_LINKED_CURL ON)
         target_link_libraries(keel_http PRIVATE CURL::libcurl)
         target_compile_definitions(keel_http PRIVATE KEEL_HTTP_HAS_CURL=1)
     endif()
@@ -137,7 +139,8 @@ if(KEEL_HTTP_BUILD_TESTS)
 
     add_test(NAME test_http COMMAND test_http)
 
-    string(REPLACE ";" "|" KEEL_STD_INC_JOINED "${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}")
+    set(KEEL_STD_INC_ALL ${CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES} ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
+    string(REPLACE ";" "|" KEEL_STD_INC_JOINED "${KEEL_STD_INC_ALL}")
     get_target_property(KEEL_CORE_INC_DIRS keel::keel INTERFACE_INCLUDE_DIRECTORIES)
     set(KEEL_DEP_INC_LIST "")
     foreach(INC_ENTRY IN LISTS KEEL_CORE_INC_DIRS)

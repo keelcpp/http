@@ -21,6 +21,10 @@ struct ParsedUrl {
     String path_and_query{};    // Starts with '/', includes '?query' if present
     bool is_secure = false;     // true for "https" and "wss"
     bool is_websocket = false;  // true for "ws" and "wss"
+
+    ParsedUrl() noexcept = default;
+    explicit ParsedUrl(Allocator* alloc) noexcept
+        : host(alloc), path_and_query(alloc) {}
 };
 
 [[nodiscard]] Result<ParsedUrl> parse_url(StringRef url, Allocator* alloc = nullptr);
@@ -35,6 +39,12 @@ struct ParsedUrl {
 struct HttpQueryParam {
     String key{};
     String value{};
+
+    HttpQueryParam() noexcept = default;
+    explicit HttpQueryParam(Allocator* alloc) noexcept
+        : key(alloc), value(alloc) {}
+    HttpQueryParam(String k, String v) noexcept
+        : key(keel::move(k)), value(keel::move(v)) {}
 };
 
 // Encodes key=value pairs separated by '&' using application/x-www-form-urlencoded rules.
@@ -79,6 +89,12 @@ enum class HttpMethod : u8 {
 struct HttpHeader {
     String name{};
     String value{};
+
+    HttpHeader() noexcept = default;
+    explicit HttpHeader(Allocator* alloc) noexcept
+        : name(alloc), value(alloc) {}
+    HttpHeader(String n, String v) noexcept
+        : name(keel::move(n)), value(keel::move(v)) {}
 };
 
 [[nodiscard]] HttpHeader make_bearer_auth_header(StringRef token, Allocator* alloc = nullptr);
@@ -87,6 +103,12 @@ struct HttpHeader {
 struct MultipartPayload {
     Array<u8> body{};
     String content_type{};
+
+    MultipartPayload() noexcept = default;
+    explicit MultipartPayload(Allocator* alloc) noexcept
+        : body(alloc), content_type(alloc) {}
+    MultipartPayload(Array<u8> b, String ct) noexcept
+        : body(keel::move(b)), content_type(keel::move(ct)) {}
 };
 
 // RFC 7578 multipart/form-data builder with OS-CSPRNG boundary generation.
@@ -132,6 +154,10 @@ struct HttpCookie {
     bool secure = false;
     bool http_only = false;
     bool host_only = true;
+
+    HttpCookie() noexcept = default;
+    explicit HttpCookie(Allocator* alloc) noexcept
+        : name(alloc), value(alloc), domain(alloc), path(alloc) {}
 };
 
 // Thread-safe RFC 6265 cookie jar.
@@ -160,7 +186,7 @@ private:
 // 3. Cross-Platform HTTP / HTTPS Client (WinHTTP / libcurl / Emscripten Fetch)
 // ============================================================================
 
-struct HttpError {
+struct [[nodiscard]] HttpError {
     ErrorCode code = ErrorCode::Ok;
     i32 os_error = 0;
     u32 attempts = 0;
@@ -169,7 +195,16 @@ struct HttpError {
 
     [[nodiscard]] constexpr bool is_ok() const noexcept { return code == ErrorCode::Ok; }
     [[nodiscard]] constexpr bool is_err() const noexcept { return code != ErrorCode::Ok; }
+    [[nodiscard]] explicit constexpr operator bool() const noexcept { return code == ErrorCode::Ok; }
     [[nodiscard]] constexpr Error to_error() const noexcept { return Error{code, os_error}; }
+
+    [[nodiscard]] constexpr bool operator==(const HttpError& other) const noexcept {
+        return code == other.code &&
+               os_error == other.os_error &&
+               attempts == other.attempts &&
+               redirect_count == other.redirect_count &&
+               message == other.message;
+    }
 };
 
 struct HttpRetryPolicy {
@@ -197,7 +232,10 @@ struct HttpRequest {
     HttpRetryPolicy retry{};
     CookieJar* cookie_jar = nullptr;   // Optional per-request jar (overrides HttpClient default)
     Atomic<bool>* cancel = nullptr;    // Optional cooperative cancellation flag
-    Allocator* alloc = nullptr;        // Optional allocator for HttpResponse buffers
+
+    HttpRequest() noexcept = default;
+    explicit HttpRequest(Allocator* alloc) noexcept
+        : url(alloc), headers(alloc), body(alloc), user_agent(alloc) {}
 };
 
 struct HttpResponse {
@@ -211,6 +249,10 @@ struct HttpResponse {
     u32 attempts = 1;
     usize bytes_received = 0;
 
+    HttpResponse() noexcept = default;
+    explicit HttpResponse(Allocator* alloc) noexcept
+        : headers(alloc), body(alloc), content_type(alloc), final_url(alloc) {}
+
     [[nodiscard]] bool is_success() const noexcept {
         return status_code >= 200 && status_code < 300;
     }
@@ -221,13 +263,16 @@ struct HttpResponse {
     }
 
     [[nodiscard]] StringRef get_header(StringRef name) const noexcept;
-    [[nodiscard]] SmallArray<StringRef, 4> get_headers(StringRef name) const;
+    [[nodiscard]] SmallArray<StringRef, 4> get_headers(StringRef name, Allocator* alloc = nullptr) const;
 };
 
 class IHttpClient {
 public:
     virtual ~IHttpClient() = default;
-    [[nodiscard]] virtual Result<HttpResponse, HttpError> execute(const HttpRequest& request) const = 0;
+    [[nodiscard]] virtual Result<HttpResponse, HttpError> execute(
+        const HttpRequest& request,
+        Allocator* alloc = nullptr
+    ) const = 0;
 };
 
 class HttpClient final : public IHttpClient {
@@ -245,13 +290,17 @@ public:
     [[nodiscard]] CookieJar* cookie_jar() const noexcept;
 
     // Thread-safe synchronous HTTP/HTTPS execution reusing the underlying OS session pool.
-    [[nodiscard]] Result<HttpResponse, HttpError> execute(const HttpRequest& request) const override;
+    [[nodiscard]] Result<HttpResponse, HttpError> execute(
+        const HttpRequest& request,
+        Allocator* alloc = nullptr
+    ) const override;
 
     // Streaming execution: delivers response body chunks to `on_chunk` without buffering
     // the full payload in HttpResponse::body. Returning false from `on_chunk` aborts with ErrorCode::Cancelled.
     [[nodiscard]] Result<HttpResponse, HttpError> execute_streaming(
         const HttpRequest& request,
-        FunctionRef<bool(ByteRef)> on_chunk
+        FunctionRef<bool(ByteRef)> on_chunk,
+        Allocator* alloc = nullptr
     ) const;
 
     // Streams an HTTP GET response directly to a file on disk.
@@ -346,7 +395,8 @@ private:
     [[nodiscard]] Result<HttpResponse, HttpError> execute_internal(
         const HttpRequest& request,
         FunctionRef<bool(ByteRef)> on_chunk,
-        bool streaming
+        bool streaming,
+        Allocator* alloc
     ) const;
 };
 
@@ -373,6 +423,10 @@ struct WebSocketMessage {
     Array<u8> data{};
     u16 close_status = 1000;
 
+    WebSocketMessage() noexcept = default;
+    explicit WebSocketMessage(Allocator* alloc) noexcept
+        : data(alloc) {}
+
     [[nodiscard]] StringRef as_text() const noexcept {
         if (data.empty()) return {};
         return StringRef(reinterpret_cast<const char*>(data.data()), data.size());
@@ -387,6 +441,10 @@ struct WebSocketConnectOptions {
     usize max_message_bytes = 16u * 1024u * 1024u;
     bool verify_tls_peer = true;
     Atomic<bool>* cancel = nullptr;
+
+    WebSocketConnectOptions() noexcept = default;
+    explicit WebSocketConnectOptions(Allocator* alloc) noexcept
+        : headers(alloc), user_agent(alloc) {}
 };
 
 class IWebSocketClient {
@@ -396,7 +454,8 @@ public:
     [[nodiscard]] virtual Error send_text(StringRef text) = 0;
     [[nodiscard]] virtual Error send_binary(ByteRef payload) = 0;
     [[nodiscard]] virtual Result<WebSocketMessage> receive(u32 timeout_ms = 5000, Allocator* alloc = nullptr) = 0;
-    [[nodiscard]] virtual Error receive_into(WebSocketMessage& out_message, u32 timeout_ms = 5000) = 0;
+    [[nodiscard]] virtual Error receive_into(u32 timeout_ms, WebSocketMessage& out_message) = 0;
+    [[nodiscard]] Error receive_into(WebSocketMessage& out_message) { return receive_into(5000, out_message); }
     virtual void close(u16 status_code = 1000, StringRef reason = "Normal closure") noexcept = 0;
     [[nodiscard]] virtual WebSocketState state() const noexcept = 0;
     [[nodiscard]] virtual FixedString<192> last_error() const noexcept = 0;
@@ -416,7 +475,8 @@ public:
     [[nodiscard]] Error send_text(StringRef text) override;
     [[nodiscard]] Error send_binary(ByteRef payload) override;
     [[nodiscard]] Result<WebSocketMessage> receive(u32 timeout_ms = 5000, Allocator* alloc = nullptr) override;
-    [[nodiscard]] Error receive_into(WebSocketMessage& out_message, u32 timeout_ms = 5000) override;
+    [[nodiscard]] Error receive_into(u32 timeout_ms, WebSocketMessage& out_message) override;
+    [[nodiscard]] Error receive_into(WebSocketMessage& out_message) { return receive_into(5000, out_message); }
     void close(u16 status_code = 1000, StringRef reason = "Normal closure") noexcept override;
 
     [[nodiscard]] WebSocketState state() const noexcept override;

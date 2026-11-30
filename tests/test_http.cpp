@@ -21,30 +21,32 @@ void check_impl(bool cond, const char* expr, const char* file, keel::i32 line) {
 
 class MockHttpClient final : public IHttpClient {
 public:
-    keel::Result<HttpResponse, HttpError> execute(const HttpRequest& request) const override {
+    keel::Result<HttpResponse, HttpError> execute(
+        const HttpRequest& request,
+        keel::Allocator* alloc = nullptr
+    ) const override {
         if (request.cancel && request.cancel->load(keel::MemoryOrder::Acquire)) {
             HttpError err{};
             err.code = keel::ErrorCode::Cancelled;
             err.message.set("Cancelled");
             return err;
         }
-        HttpResponse resp{};
+        HttpResponse resp(alloc);
         if (request.url == "https://api.example.com/echo") {
             resp.status_code = 200;
-            resp.content_type = keel::String::from("text/plain", request.alloc);
-            resp.headers.push_back(HttpHeader{
-                .name = keel::String::from("X-Server", request.alloc),
-                .value = keel::String::from("keel-mock", request.alloc)
-            });
-            resp.headers.push_back(HttpHeader{
-                .name = keel::String::from("Set-Cookie", request.alloc),
-                .value = keel::String::from("a=1", request.alloc)
-            });
-            resp.headers.push_back(HttpHeader{
-                .name = keel::String::from("Set-Cookie", request.alloc),
-                .value = keel::String::from("b=2", request.alloc)
-            });
-            resp.body = keel::Array<keel::u8>(request.alloc);
+            resp.content_type = keel::String::from("text/plain", alloc);
+            resp.headers.push_back(HttpHeader(
+                keel::String::from("X-Server", alloc),
+                keel::String::from("keel-mock", alloc)
+            ));
+            resp.headers.push_back(HttpHeader(
+                keel::String::from("Set-Cookie", alloc),
+                keel::String::from("a=1", alloc)
+            ));
+            resp.headers.push_back(HttpHeader(
+                keel::String::from("Set-Cookie", alloc),
+                keel::String::from("b=2", alloc)
+            ));
             resp.body.append(keel::ByteRef(request.body));
             resp.bytes_received = request.body.size();
         } else {
@@ -190,28 +192,28 @@ void test_auth_and_multipart() {
 void test_cookie_jar() {
     CookieJar jar;
     keel::SmallArray<HttpHeader, 8> hdrs;
-    hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("sid=xyz; Path=/; HttpOnly")
-    });
-    hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("admin=yes; Path=/api/admin; Secure")
-    });
-    hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("shared=1; Domain=example.com; Path=/")
-    });
+    hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("sid=xyz; Path=/; HttpOnly")
+    ));
+    hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("admin=yes; Path=/api/admin; Secure")
+    ));
+    hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("shared=1; Domain=example.com; Path=/")
+    ));
     // Security: evil domain must be rejected for sub.example.com!
-    hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("hijack=1; Domain=other.com; Path=/")
-    });
+    hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("hijack=1; Domain=other.com; Path=/")
+    ));
     // Expired in past must not be stored!
-    hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("old=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT")
-    });
+    hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("old=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT")
+    ));
 
     jar.store_from_headers("https://sub.example.com/api/login", keel::ArrayRef<HttpHeader>(hdrs));
     CHECK(jar.size() == 3);
@@ -234,20 +236,20 @@ void test_cookie_jar() {
 
     // Max-Age=0 deletes cookie (and takes precedence over future Expires per RFC 6265 §5.3).
     keel::SmallArray<HttpHeader, 4> del_hdrs;
-    del_hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("sid=; Path=/; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Max-Age=0")
-    });
+    del_hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("sid=; Path=/; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Max-Age=0")
+    ));
     jar.store_from_headers("https://sub.example.com/api/logout", keel::ArrayRef<HttpHeader>(del_hdrs));
     CHECK(jar.size() == 2);
     CHECK(!jar.cookie_header_for("https://sub.example.com/").as_ref().contains("sid="));
 
     // Future Expires stores cookie; path boundary /api must NOT match /apiv2.
     keel::SmallArray<HttpHeader, 4> edge_hdrs;
-    edge_hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("fut=ok; Path=/api; Expires=Wed, 21 Oct 2099 07:28:00 GMT")
-    });
+    edge_hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("fut=ok; Path=/api; Expires=Wed, 21 Oct 2099 07:28:00 GMT")
+    ));
     jar.store_from_headers("https://sub.example.com/api/v1", keel::ArrayRef<HttpHeader>(edge_hdrs));
     CHECK(jar.cookie_header_for("https://sub.example.com/api").as_ref().contains("fut=ok"));
     CHECK(jar.cookie_header_for("https://sub.example.com/api/items").as_ref().contains("fut=ok"));
@@ -256,23 +258,28 @@ void test_cookie_jar() {
     // RFC 6265 §5.1.3: IP literal must reject domain-suffix cookie attributes.
     CookieJar ip_jar;
     keel::SmallArray<HttpHeader, 2> ip_hdrs;
-    ip_hdrs.push_back(HttpHeader{
-        .name = keel::String::from("Set-Cookie"),
-        .value = keel::String::from("bad=1; Domain=0.0.1; Path=/")
-    });
+    ip_hdrs.push_back(HttpHeader(
+        keel::String::from("Set-Cookie"),
+        keel::String::from("bad=1; Domain=0.0.1; Path=/")
+    ));
     ip_jar.store_from_headers("http://127.0.0.1:8080/", keel::ArrayRef<HttpHeader>(ip_hdrs));
     CHECK(ip_jar.size() == 0);
 }
 
 void test_http_types_and_mock() {
+    HttpError ok_err{};
+    CHECK(static_cast<bool>(ok_err));
+    CHECK(ok_err == HttpError{});
+
+    keel::Arena arena(16384);
     MockHttpClient mock;
-    HttpRequest req{};
-    req.url = keel::String::from("https://api.example.com/echo");
+    HttpRequest req(arena.allocator());
+    req.url = keel::String::from("https://api.example.com/echo", arena.allocator());
     req.method = HttpMethod::Post;
     const keel::StringRef payload = "hello keel::http";
     req.body.append(keel::ByteRef(reinterpret_cast<const keel::u8*>(payload.data()), payload.size()));
 
-    const auto res = mock.execute(req);
+    const auto res = mock.execute(req, arena.allocator());
     CHECK(res.is_ok());
     if (res.is_ok()) {
         const HttpResponse& resp = res.value();
@@ -282,14 +289,15 @@ void test_http_types_and_mock() {
         CHECK(resp.get_header("x-server") == "keel-mock");
         CHECK(resp.get_header("X-SERVER") == "keel-mock");
         CHECK(resp.get_header("missing").empty());
-        const auto cookies = resp.get_headers("set-cookie");
+        const auto cookies = resp.get_headers("set-cookie", arena.allocator());
         CHECK(cookies.size() == 2 && cookies[0] == "a=1" && cookies[1] == "b=2");
     }
 
     keel::Atomic<bool> cancel_flag(true);
     req.cancel = &cancel_flag;
-    const auto cancelled = mock.execute(req);
+    const auto cancelled = mock.execute(req, arena.allocator());
     CHECK(cancelled.is_err());
+    CHECK(!static_cast<bool>(cancelled.error()));
     CHECK(cancelled.error().code == keel::ErrorCode::Cancelled);
 }
 
@@ -792,7 +800,7 @@ keel::i32 run_integration_suite(
         }
         CHECK(ws.send_binary(keel::ByteRef(bin)).is_ok());
         WebSocketMessage bmsg{};
-        CHECK(ws.receive_into(bmsg, 5000).is_ok());
+        CHECK(ws.receive_into(5000, bmsg).is_ok());
         CHECK(bmsg.type == WebSocketFrameType::Binary);
         CHECK(bmsg.data.size() == bin.size());
         bool bin_ok = (bmsg.data.size() == bin.size());

@@ -189,7 +189,8 @@ constexpr char kBase64Alphabet[64] = {
 
 // RFC 3986 §5.2.4 dot-segment removal.
 [[nodiscard]] String normalize_url_path(StringRef path, Allocator* alloc = nullptr) {
-    Array<StringRef> segs;
+    auto scratch = get_scratch(alloc);
+    Array<StringRef> segs(scratch.allocator());
     usize i = 0;
     const bool trailing_slash = !path.empty() && path.back() == '/';
     bool ended_with_dot = false;
@@ -372,13 +373,13 @@ constexpr char kBase64Alphabet[64] = {
     return req_path[cookie_path.size()] == '/';
 }
 
-[[nodiscard]] String default_cookie_path(StringRef path_and_query) {
+[[nodiscard]] String default_cookie_path(StringRef path_and_query, Allocator* alloc = nullptr) {
     const usize qpos = path_and_query.find('?');
     const StringRef path = (qpos == StringRef::npos) ? path_and_query : path_and_query.substr(0, qpos);
-    if (path.empty() || path[0] != '/') return String::from("/");
+    if (path.empty() || path[0] != '/') return String::from("/", alloc);
     const usize last_slash = path.rfind('/');
-    if (last_slash == StringRef::npos || last_slash == 0) return String::from("/");
-    return String::from(path.substr(0, last_slash));
+    if (last_slash == StringRef::npos || last_slash == 0) return String::from("/", alloc);
+    return String::from(path.substr(0, last_slash), alloc);
 }
 
 #if defined(_WIN32)
@@ -493,16 +494,17 @@ struct WideBuffer {
     return wb;
 }
 
-[[nodiscard]] String wide_to_utf8(const wchar_t* wide, usize wide_len) {
-    if (!wide || wide_len == 0) return String{};
+[[nodiscard]] String wide_to_utf8(const wchar_t* wide, usize wide_len, Allocator* alloc = nullptr) {
+    if (!wide || wide_len == 0) return String(alloc);
     const i32 needed = WideCharToMultiByte(
         CP_UTF8, 0, wide, as<i32>(wide_len), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return String{};
-    Array<char> tmp;
+    if (needed <= 0) return String(alloc);
+    auto scratch = get_scratch(alloc);
+    Array<char> tmp(scratch.allocator());
     tmp.resize(as<usize>(needed));
     WideCharToMultiByte(
         CP_UTF8, 0, wide, as<i32>(wide_len), tmp.data(), needed, nullptr, nullptr);
-    return String::from(StringRef(tmp.data(), tmp.size()));
+    return String::from(StringRef(tmp.data(), tmp.size()), alloc);
 }
 
 [[nodiscard]] const wchar_t* http_method_to_wide_cstr(HttpMethod method) noexcept {
@@ -532,7 +534,8 @@ void parse_winhttp_raw_headers(HINTERNET hRequest, SmallArray<HttpHeader, 8>& ou
         return;
     }
 
-    Array<wchar_t> raw_buf;
+    auto scratch = get_scratch(alloc);
+    Array<wchar_t> raw_buf(scratch.allocator());
     raw_buf.resize(byte_size / sizeof(wchar_t), L'\0');
     if (!WinHttpQueryHeaders(
             hRequest,
@@ -545,7 +548,7 @@ void parse_winhttp_raw_headers(HINTERNET hRequest, SmallArray<HttpHeader, 8>& ou
     }
 
     const usize actual_wchars = byte_size / sizeof(wchar_t);
-    const String utf8_raw = wide_to_utf8(raw_buf.data(), actual_wchars);
+    const String utf8_raw = wide_to_utf8(raw_buf.data(), actual_wchars, scratch.allocator());
     StringRef sv = utf8_raw.as_ref();
     bool first_line = true;
     while (!sv.empty()) {
@@ -588,7 +591,7 @@ void parse_winhttp_raw_headers(HINTERNET hRequest, SmallArray<HttpHeader, 8>& ou
 // ============================================================================
 
 Result<ParsedUrl> parse_url(StringRef url, Allocator* alloc) {
-    ParsedUrl result{};
+    ParsedUrl result(alloc);
     url = trim_ascii(url);
     if (url.empty()) return Error{ErrorCode::InvalidArgument};
 
@@ -1000,10 +1003,10 @@ MultipartFormData& MultipartFormData::add_file(
 
 MultipartPayload MultipartFormData::build(Allocator* alloc) const {
     Allocator* a = alloc ? alloc : m_alloc;
-    MultipartPayload out{
-        .body = Array<u8>(a),
-        .content_type = String::with_capacity(30u + m_boundary.size(), a)
-    };
+    MultipartPayload out(
+        Array<u8>(a),
+        String::with_capacity(30u + m_boundary.size(), a)
+    );
     out.content_type.append("multipart/form-data; boundary=");
     out.content_type.append(m_boundary);
 
@@ -1109,12 +1112,14 @@ void CookieJar::set_cookie(const HttpCookie& cookie) {
 void CookieJar::store_from_headers(StringRef request_url, ArrayRef<HttpHeader> response_headers) {
     if (!m_impl) return;
     Allocator* a = m_impl->alloc;
-    const auto parsed_r = parse_url(request_url, a);
+    auto scratch = get_scratch(a);
+    Allocator* salloc = scratch.allocator();
+    const auto parsed_r = parse_url(request_url, salloc);
     if (!parsed_r.is_ok()) return;
     const ParsedUrl& parsed = parsed_r.value();
 
-    const String req_host_lower = to_lower_ascii(parsed.host.as_ref(), a);
-    const String def_path = default_cookie_path(parsed.path_and_query.as_ref());
+    const String req_host_lower = to_lower_ascii(parsed.host.as_ref(), salloc);
+    const String def_path = default_cookie_path(parsed.path_and_query.as_ref(), salloc);
     const i64 now = wall_clock_sec();
 
     for (usize h = 0; h < response_headers.size(); ++h) {
@@ -1192,11 +1197,13 @@ void CookieJar::store_from_headers(StringRef request_url, ArrayRef<HttpHeader> r
 String CookieJar::cookie_header_for(StringRef request_url, Allocator* alloc) const {
     Allocator* a = alloc ? alloc : (m_impl ? m_impl->alloc : default_allocator());
     if (!m_impl) return String(a);
-    const auto parsed_r = parse_url(request_url, a);
+    auto scratch = get_scratch(a);
+    Allocator* salloc = scratch.allocator();
+    const auto parsed_r = parse_url(request_url, salloc);
     if (!parsed_r.is_ok()) return String(a);
     const ParsedUrl& parsed = parsed_r.value();
 
-    const String req_host_lower = to_lower_ascii(parsed.host.as_ref(), a);
+    const String req_host_lower = to_lower_ascii(parsed.host.as_ref(), salloc);
     const usize qpos = parsed.path_and_query.as_ref().find('?');
     const StringRef req_path = (qpos == StringRef::npos)
         ? parsed.path_and_query.as_ref()
@@ -1207,7 +1214,7 @@ String CookieJar::cookie_header_for(StringRef request_url, Allocator* alloc) con
         usize idx = 0;
         usize path_len = 0;
     };
-    SmallArray<Matched, 8> matches;
+    SmallArray<Matched, 8> matches(salloc);
 
     LockGuard<Mutex> lk(m_impl->mutex);
     for (usize i = 0; i < m_impl->cookies.size(); ++i) {
@@ -1260,8 +1267,8 @@ StringRef HttpResponse::get_header(StringRef name) const noexcept {
     return {};
 }
 
-SmallArray<StringRef, 4> HttpResponse::get_headers(StringRef name) const {
-    SmallArray<StringRef, 4> out;
+SmallArray<StringRef, 4> HttpResponse::get_headers(StringRef name, Allocator* alloc) const {
+    SmallArray<StringRef, 4> out(alloc);
     for (usize i = 0; i < headers.size(); ++i) {
         if (equals_ignore_case(headers[i].name.as_ref(), name)) {
             out.push_back(headers[i].value.as_ref());
@@ -1427,12 +1434,11 @@ HttpRequest make_verb_request(
     ArrayRef<HttpHeader> headers,
     StringRef default_ua,
     u32 timeout_ms,
-    Allocator* alloc
+    Allocator* req_alloc
 ) {
-    HttpRequest req{};
-    req.url = String::from(url, alloc);
+    HttpRequest req(req_alloc);
+    req.url = String::from(url, req_alloc);
     req.method = method;
-    req.body = Array<u8>(alloc);
     if (!body.empty()) {
         req.body.append(body);
     }
@@ -1441,23 +1447,22 @@ HttpRequest make_verb_request(
         if (equals_ignore_case(headers[i].name.as_ref(), "Content-Type")) {
             has_ct = true;
         }
-        req.headers.push_back(HttpHeader{
-            .name = headers[i].name.clone(alloc),
-            .value = headers[i].value.clone(alloc)
-        });
+        req.headers.push_back(HttpHeader(
+            headers[i].name.clone(req_alloc),
+            headers[i].value.clone(req_alloc)
+        ));
     }
     if (!content_type.empty() && !has_ct) {
-        req.headers.push_back(HttpHeader{
-            .name = String::from("Content-Type", alloc),
-            .value = String::from(content_type, alloc)
-        });
+        req.headers.push_back(HttpHeader(
+            String::from("Content-Type", req_alloc),
+            String::from(content_type, req_alloc)
+        ));
     }
     if (!default_ua.empty()) {
-        req.user_agent = String::from(default_ua, alloc);
+        req.user_agent = String::from(default_ua, req_alloc);
     }
     req.connect_timeout_ms = timeout_ms;
     req.read_timeout_ms = timeout_ms;
-    req.alloc = alloc;
     return req;
 }
 
@@ -1527,57 +1532,65 @@ struct HopResult {
 
 Result<HttpResponse, HttpError> HttpClient::get(
     StringRef url, ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Get, url, {}, {}, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Get, url, {}, {}, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::head(
     StringRef url, ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Head, url, {}, {}, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Head, url, {}, {}, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::options(
     StringRef url, ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Options, url, {}, {}, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Options, url, {}, {}, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::post(
     StringRef url, ByteRef body, StringRef content_type,
     ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc
 ) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Post, url, body, content_type, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Post, url, body, content_type, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::put(
     StringRef url, ByteRef body, StringRef content_type,
     ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc
 ) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Put, url, body, content_type, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Put, url, body, content_type, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::patch(
     StringRef url, ByteRef body, StringRef content_type,
     ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc
 ) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Patch, url, body, content_type, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Patch, url, body, content_type, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::del(
     StringRef url, ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    return execute(make_verb_request(HttpMethod::Delete, url, {}, {}, headers, ua, timeout_ms, alloc));
+    return execute(make_verb_request(HttpMethod::Delete, url, {}, {}, headers, ua, timeout_ms, scratch.allocator()), alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::post_form(
     StringRef url, ArrayRef<HttpQueryParam> fields,
     ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc
 ) const {
-    const String encoded = build_query_string(fields, alloc);
+    auto scratch = get_scratch(alloc);
+    const String encoded = build_query_string(fields, scratch.allocator());
     const ByteRef body(reinterpret_cast<const u8*>(encoded.data()), encoded.size());
     return post(url, body, "application/x-www-form-urlencoded", headers, timeout_ms, alloc);
 }
@@ -1586,7 +1599,8 @@ Result<HttpResponse, HttpError> HttpClient::post_multipart(
     StringRef url, const MultipartFormData& form,
     ArrayRef<HttpHeader> headers, u32 timeout_ms, Allocator* alloc
 ) const {
-    MultipartPayload mp = form.build(alloc);
+    auto scratch = get_scratch(alloc);
+    MultipartPayload mp = form.build(scratch.allocator());
     return post(url, ByteRef(mp.body), mp.content_type.as_ref(), headers, timeout_ms, alloc);
 }
 
@@ -1595,8 +1609,9 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
     ArrayRef<HttpHeader> headers, u32 timeout_ms,
     Atomic<bool>* cancel, Allocator* alloc
 ) const {
+    auto scratch = get_scratch(alloc);
     const StringRef ua = m_impl ? m_impl->default_user_agent.as_ref() : StringRef{};
-    HttpRequest req = make_verb_request(HttpMethod::Get, url, {}, {}, headers, ua, timeout_ms, alloc);
+    HttpRequest req = make_verb_request(HttpMethod::Get, url, {}, {}, headers, ua, timeout_ms, scratch.allocator());
     req.max_response_bytes = Limits<usize>::kMax;
     req.cancel = cancel;
 
@@ -1620,7 +1635,7 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
             return false;
         }
         return true;
-    });
+    }, alloc);
 
     const Error close_err = file.close();
     if (disk_err.is_err() || close_err.is_err()) {
@@ -1644,25 +1659,29 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
     return res;
 }
 
-Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequest& request) const {
+Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequest& request, Allocator* alloc) const {
     auto noop_chunk = [](ByteRef) -> bool { return true; };
-    return execute_internal(request, noop_chunk, false);
+    return execute_internal(request, noop_chunk, false, alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::execute_streaming(
     const HttpRequest& request,
-    FunctionRef<bool(ByteRef)> on_chunk
+    FunctionRef<bool(ByteRef)> on_chunk,
+    Allocator* alloc
 ) const {
-    return execute_internal(request, on_chunk, true);
+    return execute_internal(request, on_chunk, true, alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::execute_internal(
     const HttpRequest& request,
     FunctionRef<bool(ByteRef)> on_chunk,
-    bool streaming
+    bool streaming,
+    Allocator* alloc
 ) const {
     const u64 t0_ns = monotonic_ns();
-    Allocator* resp_alloc = request.alloc ? request.alloc : (m_impl ? m_impl->alloc : default_allocator());
+    Allocator* resp_alloc = alloc ? alloc : (m_impl ? m_impl->alloc : default_allocator());
+    auto hop_scratch = get_scratch(resp_alloc);
+    Allocator* salloc = hop_scratch.allocator();
 
     if (is_cancelled(request.cancel)) {
         return HttpError{
@@ -1674,7 +1693,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         };
     }
 
-    const auto initial_parsed_r = parse_url(request.url.as_ref(), resp_alloc);
+    const auto initial_parsed_r = parse_url(request.url.as_ref(), salloc);
     if (!initial_parsed_r.is_ok() || initial_parsed_r.value().is_websocket) {
         return HttpError{
             .code = ErrorCode::InvalidArgument,
@@ -1700,8 +1719,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
     ) -> HopResult {
         HopResult hop{};
         HttpResponse& response = hop.response;
-        response.body = Array<u8>(resp_alloc);
-        response.content_type = String(resp_alloc);
+        response = HttpResponse(resp_alloc);
         response.final_url = String::from(url_str, resp_alloc);
 
         if (is_cancelled(request.cancel)) {
@@ -2281,7 +2299,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         return hop;
     };
 
-    HttpResponse final_response{};
+    HttpResponse final_response(resp_alloc);
     u32 attempts = 0;
 
     for (u32 retry_idx = 0; ; ++retry_idx) {
@@ -2295,41 +2313,41 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         }
         ++attempts;
 
-        String cur_url = request.url.clone(resp_alloc);
-        ParsedUrl cur_parsed = parse_url(cur_url.as_ref(), resp_alloc).value();
+        String cur_url = request.url.clone(salloc);
+        ParsedUrl cur_parsed = parse_url(cur_url.as_ref(), salloc).value();
         HttpMethod cur_method = request.method;
-        SmallArray<HttpHeader, 8> cur_headers;
+        SmallArray<HttpHeader, 8> cur_headers(salloc);
         for (usize i = 0; i < request.headers.size(); ++i) {
-            cur_headers.push_back(HttpHeader{
-                .name = request.headers[i].name.clone(resp_alloc),
-                .value = request.headers[i].value.clone(resp_alloc)
-            });
+            cur_headers.push_back(HttpHeader(
+                request.headers[i].name.clone(salloc),
+                request.headers[i].value.clone(salloc)
+            ));
         }
-        Array<u8> cur_body(resp_alloc);
+        Array<u8> cur_body(salloc);
         cur_body.append(ByteRef(request.body));
 
         u32 redirects = 0;
         HopResult hop{};
 
         for (;;) {
-            SmallArray<HttpHeader, 8> hop_headers;
+            SmallArray<HttpHeader, 8> hop_headers(salloc);
             bool has_cookie_hdr = false;
             for (usize i = 0; i < cur_headers.size(); ++i) {
                 if (equals_ignore_case(cur_headers[i].name.as_ref(), "Cookie")) {
                     has_cookie_hdr = true;
                 }
-                hop_headers.push_back(HttpHeader{
-                    .name = cur_headers[i].name.clone(resp_alloc),
-                    .value = cur_headers[i].value.clone(resp_alloc)
-                });
+                hop_headers.push_back(HttpHeader(
+                    cur_headers[i].name.clone(salloc),
+                    cur_headers[i].value.clone(salloc)
+                ));
             }
             if (active_jar && !has_cookie_hdr) {
-                String cookie_val = active_jar->cookie_header_for(cur_url.as_ref(), resp_alloc);
+                String cookie_val = active_jar->cookie_header_for(cur_url.as_ref(), salloc);
                 if (!cookie_val.empty()) {
-                    hop_headers.push_back(HttpHeader{
-                        .name = String::from("Cookie", resp_alloc),
-                        .value = keel::move(cookie_val)
-                    });
+                    hop_headers.push_back(HttpHeader(
+                        String::from("Cookie", salloc),
+                        keel::move(cookie_val)
+                    ));
                 }
             }
 
@@ -2360,7 +2378,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         };
                         break;
                     }
-                    auto next_url_r = resolve_url(cur_url.as_ref(), location, resp_alloc);
+                    auto next_url_r = resolve_url(cur_url.as_ref(), location, salloc);
                     if (!next_url_r.is_ok()) {
                         hop.err = HttpError{
                             .code = ErrorCode::InvalidArgument,
@@ -2368,7 +2386,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         };
                         break;
                     }
-                    auto next_parsed_r = parse_url(next_url_r.value().as_ref(), resp_alloc);
+                    auto next_parsed_r = parse_url(next_url_r.value().as_ref(), salloc);
                     if (!next_parsed_r.is_ok() || next_parsed_r.value().is_websocket) {
                         hop.err = HttpError{
                             .code = ErrorCode::InvalidArgument,
@@ -2378,7 +2396,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                     }
 
                     if (!same_origin(cur_parsed, next_parsed_r.value())) {
-                        SmallArray<HttpHeader, 8> filtered;
+                        SmallArray<HttpHeader, 8> filtered(salloc);
                         for (usize i = 0; i < cur_headers.size(); ++i) {
                             const StringRef n = cur_headers[i].name.as_ref();
                             if (equals_ignore_case(n, "Authorization") ||
@@ -2398,7 +2416,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                     if (downgrade_to_get) {
                         cur_method = HttpMethod::Get;
                         cur_body.clear();
-                        SmallArray<HttpHeader, 8> filtered;
+                        SmallArray<HttpHeader, 8> filtered(salloc);
                         for (usize i = 0; i < cur_headers.size(); ++i) {
                             const StringRef n = cur_headers[i].name.as_ref();
                             if (equals_ignore_case(n, "Content-Type") ||
@@ -2924,7 +2942,7 @@ Error WebSocketClient::send_binary(ByteRef payload) {
 #endif
 }
 
-Error WebSocketClient::receive_into(WebSocketMessage& out_message, u32 timeout_ms) {
+Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_message) {
     out_message.type = WebSocketFrameType::Text;
     out_message.data.clear();
     out_message.close_status = 1000;
@@ -3066,9 +3084,8 @@ Error WebSocketClient::receive_into(WebSocketMessage& out_message, u32 timeout_m
 
 Result<WebSocketMessage> WebSocketClient::receive(u32 timeout_ms, Allocator* alloc) {
     Allocator* a = alloc ? alloc : (m_impl ? m_impl->alloc : default_allocator());
-    WebSocketMessage msg{};
-    msg.data = Array<u8>(a);
-    KEEL_TRY(receive_into(msg, timeout_ms));
+    WebSocketMessage msg(a);
+    KEEL_TRY(receive_into(timeout_ms, msg));
     return msg;
 }
 
