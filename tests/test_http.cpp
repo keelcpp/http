@@ -299,6 +299,32 @@ void test_http_types_and_mock() {
     CHECK(cancelled.is_err());
     CHECK(!static_cast<bool>(cancelled.error()));
     CHECK(cancelled.error().code == keel::ErrorCode::Cancelled);
+
+    // K-06: Zero-alloc HttpRequestView through both IHttpClient* and HttpClient
+    const HttpHeaderRef view_hdrs[] = {
+        HttpHeaderRef("Accept", "image/png"),
+        HttpHeaderRef("X-Tile", "12/2048/1365"),
+    };
+    HttpRequestView rview{};
+    rview.url = "https://api.example.com/echo";
+    rview.method = HttpMethod::Post;
+    rview.headers = keel::ArrayRef<HttpHeaderRef>(view_hdrs, 2);
+    rview.body = keel::ByteRef(reinterpret_cast<const keel::u8*>(payload.data()), payload.size());
+    rview.user_agent = "guikit-geo/1.1";
+
+    const IHttpClient& iface = mock;
+    const auto vres = iface.execute(rview, arena.allocator());
+    CHECK(vres.is_ok());
+    if (vres.is_ok()) {
+        CHECK(vres.value().status_code == 200);
+        CHECK(vres.value().body_as_text() == "hello keel::http");
+    }
+
+    rview.cancel = &cancel_flag;
+    HttpClient real_client("keel-test/1.1", arena.allocator());
+    const auto vcanc = real_client.execute(rview, arena.allocator());
+    CHECK(vcanc.is_err());
+    CHECK(vcanc.error().code == keel::ErrorCode::Cancelled);
 }
 
 void test_clients_lifecycle() {

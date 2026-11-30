@@ -1674,7 +1674,39 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
     return res;
 }
 
+Result<HttpResponse, HttpError> IHttpClient::execute(const HttpRequestView& request, Allocator* alloc) const {
+    auto scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    HttpRequest owned(salloc);
+    owned.url = String::from(request.url, salloc);
+    owned.method = request.method;
+    owned.headers.reserve(request.headers.size());
+    for (usize i = 0; i < request.headers.size(); ++i) {
+        owned.headers.push_back(HttpHeader(
+            String::from(request.headers[i].name, salloc),
+            String::from(request.headers[i].value, salloc)
+        ));
+    }
+    owned.body.append(request.body);
+    owned.user_agent = String::from(request.user_agent, salloc);
+    owned.connect_timeout_ms = request.connect_timeout_ms;
+    owned.read_timeout_ms = request.read_timeout_ms;
+    owned.max_response_bytes = request.max_response_bytes;
+    owned.follow_redirects = request.follow_redirects;
+    owned.verify_tls_peer = request.verify_tls_peer;
+    owned.max_redirects = request.max_redirects;
+    owned.retry = request.retry;
+    owned.cookie_jar = request.cookie_jar;
+    owned.cancel = request.cancel;
+    return execute(owned, alloc);
+}
+
 Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequest& request, Allocator* alloc) const {
+    auto noop_chunk = [](ByteRef) -> bool { return true; };
+    return execute_streaming(request, noop_chunk, alloc);
+}
+
+Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequestView& request, Allocator* alloc) const {
     auto noop_chunk = [](ByteRef) -> bool { return true; };
     return execute_internal(request, noop_chunk, false, alloc);
 }
@@ -1684,11 +1716,41 @@ Result<HttpResponse, HttpError> HttpClient::execute_streaming(
     FunctionRef<bool(ByteRef)> on_chunk,
     Allocator* alloc
 ) const {
+    auto scratch = get_scratch(alloc);
+    SmallArray<HttpHeaderRef, 8> hdr_refs(scratch.allocator());
+    hdr_refs.reserve(request.headers.size());
+    for (usize i = 0; i < request.headers.size(); ++i) {
+        hdr_refs.push_back(HttpHeaderRef(request.headers[i]));
+    }
+    const HttpRequestView view{
+        .url = request.url.as_ref(),
+        .method = request.method,
+        .headers = ArrayRef<HttpHeaderRef>(hdr_refs),
+        .body = ByteRef(request.body),
+        .user_agent = request.user_agent.as_ref(),
+        .connect_timeout_ms = request.connect_timeout_ms,
+        .read_timeout_ms = request.read_timeout_ms,
+        .max_response_bytes = request.max_response_bytes,
+        .follow_redirects = request.follow_redirects,
+        .verify_tls_peer = request.verify_tls_peer,
+        .max_redirects = request.max_redirects,
+        .retry = request.retry,
+        .cookie_jar = request.cookie_jar,
+        .cancel = request.cancel,
+    };
+    return execute_internal(view, on_chunk, true, alloc);
+}
+
+Result<HttpResponse, HttpError> HttpClient::execute_streaming(
+    const HttpRequestView& request,
+    FunctionRef<bool(ByteRef)> on_chunk,
+    Allocator* alloc
+) const {
     return execute_internal(request, on_chunk, true, alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::execute_internal(
-    const HttpRequest& request,
+    const HttpRequestView& request,
     FunctionRef<bool(ByteRef)> on_chunk,
     bool streaming,
     Allocator* alloc
@@ -1708,7 +1770,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         };
     }
 
-    const auto initial_parsed_r = parse_url(request.url.as_ref(), salloc);
+    const auto initial_parsed_r = parse_url(request.url, salloc);
     if (!initial_parsed_r.is_ok() || initial_parsed_r.value().is_websocket) {
         return HttpError{
             .code = ErrorCode::InvalidArgument,
@@ -1843,7 +1905,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         if (!caller_has_ua) {
             const StringRef effective_ua = request.user_agent.empty()
                 ? m_impl->default_user_agent.as_ref()
-                : request.user_agent.as_ref();
+                : request.user_agent;
             if (!effective_ua.empty() && is_safe_header_token(effective_ua)) {
                 extra_headers.append_literal(L"User-Agent: ");
                 extra_headers.append_utf8(effective_ua);
@@ -2222,7 +2284,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
 
         const StringRef effective_ua = request.user_agent.empty()
             ? m_impl->default_user_agent.as_ref()
-            : request.user_agent.as_ref();
+            : request.user_agent;
         String ua_str(resp_alloc);
         if (!effective_ua.empty() && is_safe_header_token(effective_ua)) {
             ua_str = String::from(effective_ua, resp_alloc);
@@ -2328,18 +2390,17 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         }
         ++attempts;
 
-        String cur_url = request.url.clone(salloc);
+        String cur_url = String::from(request.url, salloc);
         ParsedUrl cur_parsed = parse_url(cur_url.as_ref(), salloc).value();
         HttpMethod cur_method = request.method;
         SmallArray<HttpHeader, 8> cur_headers(salloc);
         for (usize i = 0; i < request.headers.size(); ++i) {
             cur_headers.push_back(HttpHeader(
-                request.headers[i].name.clone(salloc),
-                request.headers[i].value.clone(salloc)
+                String::from(request.headers[i].name, salloc),
+                String::from(request.headers[i].value, salloc)
             ));
         }
-        Array<u8> cur_body(salloc);
-        cur_body.append(ByteRef(request.body));
+        ByteRef cur_body = request.body;
 
         u32 redirects = 0;
         HopResult hop{};
@@ -2371,7 +2432,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                 cur_url.as_ref(),
                 cur_method,
                 hop_headers,
-                ByteRef(cur_body),
+                cur_body,
                 streaming,
                 true,
                 retry_idx,
@@ -2430,7 +2491,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         ((st == 301 || st == 302) && cur_method == HttpMethod::Post);
                     if (downgrade_to_get) {
                         cur_method = HttpMethod::Get;
-                        cur_body.clear();
+                        cur_body = ByteRef{};
                         SmallArray<HttpHeader, 8> filtered(salloc);
                         for (usize i = 0; i < cur_headers.size(); ++i) {
                             const StringRef n = cur_headers[i].name.as_ref();

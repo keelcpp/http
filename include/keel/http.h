@@ -97,6 +97,15 @@ struct HttpHeader {
         : name(keel::move(n)), value(keel::move(v)) {}
 };
 
+struct HttpHeaderRef {
+    StringRef name{};
+    StringRef value{};
+
+    constexpr HttpHeaderRef() noexcept = default;
+    constexpr HttpHeaderRef(StringRef n, StringRef v) noexcept : name(n), value(v) {}
+    HttpHeaderRef(const HttpHeader& h) noexcept : name(h.name.as_ref()), value(h.value.as_ref()) {}
+};
+
 [[nodiscard]] HttpHeader make_bearer_auth_header(StringRef token, Allocator* alloc = nullptr);
 [[nodiscard]] HttpHeader make_basic_auth_header(StringRef username, StringRef password, Allocator* alloc = nullptr);
 
@@ -240,6 +249,24 @@ struct HttpRequest {
         : url(alloc), headers(alloc), body(alloc), user_agent(alloc) {}
 };
 
+// Zero-allocation non-owning HTTP request descriptor (`execute(const HttpRequestView&)`).
+struct HttpRequestView {
+    StringRef url{};
+    HttpMethod method = HttpMethod::Get;
+    ArrayRef<HttpHeaderRef> headers{};
+    ByteRef body{};
+    StringRef user_agent{};
+    u32 connect_timeout_ms = 2500;
+    u32 read_timeout_ms = 5000;
+    usize max_response_bytes = 16u * 1024u * 1024u; // 16 MB safety cap
+    bool follow_redirects = true;
+    bool verify_tls_peer = true;
+    u32 max_redirects = 10;
+    HttpRetryPolicy retry{};
+    CookieJar* cookie_jar = nullptr;   // Optional per-request jar (overrides HttpClient default)
+    Atomic<bool>* cancel = nullptr;    // Optional cooperative cancellation flag
+};
+
 struct HttpResponse {
     i32 status_code = 0;
     SmallArray<HttpHeader, 8> headers{};
@@ -275,6 +302,11 @@ public:
         const HttpRequest& request,
         Allocator* alloc = nullptr
     ) const = 0;
+
+    [[nodiscard]] virtual Result<HttpResponse, HttpError> execute(
+        const HttpRequestView& request,
+        Allocator* alloc = nullptr
+    ) const;
 };
 
 class HttpClient final : public IHttpClient {
@@ -297,10 +329,21 @@ public:
         Allocator* alloc = nullptr
     ) const override;
 
+    [[nodiscard]] Result<HttpResponse, HttpError> execute(
+        const HttpRequestView& request,
+        Allocator* alloc = nullptr
+    ) const override;
+
     // Streaming execution: delivers response body chunks to `on_chunk` without buffering
     // the full payload in HttpResponse::body. Returning false from `on_chunk` aborts with ErrorCode::Cancelled.
     [[nodiscard]] Result<HttpResponse, HttpError> execute_streaming(
         const HttpRequest& request,
+        FunctionRef<bool(ByteRef)> on_chunk,
+        Allocator* alloc = nullptr
+    ) const;
+
+    [[nodiscard]] Result<HttpResponse, HttpError> execute_streaming(
+        const HttpRequestView& request,
         FunctionRef<bool(ByteRef)> on_chunk,
         Allocator* alloc = nullptr
     ) const;
@@ -395,7 +438,7 @@ private:
     Impl* m_impl = nullptr;
 
     [[nodiscard]] Result<HttpResponse, HttpError> execute_internal(
-        const HttpRequest& request,
+        const HttpRequestView& request,
         FunctionRef<bool(ByteRef)> on_chunk,
         bool streaming,
         Allocator* alloc
