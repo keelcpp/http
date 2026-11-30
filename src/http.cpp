@@ -236,7 +236,7 @@ constexpr char kBase64Alphabet[64] = {
     const u16 default_port = u.is_secure ? 443u : 80u;
     if (u.port != default_port) {
         char pbuf[16];
-        const usize n = format_u64(pbuf, sizeof(pbuf), as<u64>(u.port));
+        const usize n = format_u64(as<u64>(u.port), pbuf, sizeof(pbuf));
         out.push_back(':');
         out.append(StringRef(pbuf, n));
     }
@@ -747,11 +747,13 @@ Result<String> url_decode(StringRef input, bool plus_as_space, Allocator* alloc)
 
 String build_query_string(ArrayRef<HttpQueryParam> params, Allocator* alloc) {
     String out(alloc);
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
     for (usize i = 0; i < params.size(); ++i) {
         if (i > 0) out.push_back('&');
-        out.append(url_encode(params[i].key.as_ref(), true, alloc));
+        out.append(url_encode(params[i].key.as_ref(), true, salloc));
         out.push_back('=');
-        out.append(url_encode(params[i].value.as_ref(), true, alloc));
+        out.append(url_encode(params[i].value.as_ref(), true, salloc));
     }
     return out;
 }
@@ -788,7 +790,9 @@ Array<HttpQueryParam> parse_query_string(StringRef query, Allocator* alloc) {
 
 Result<String> resolve_url(StringRef base_url, StringRef location, Allocator* alloc) {
     location = trim_ascii(location);
-    KEEL_TRY_ASSIGN(const ParsedUrl base, parse_url(base_url, alloc));
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    KEEL_TRY_ASSIGN(const ParsedUrl base, parse_url(base_url, salloc));
     if (location.empty()) return String::from(trim_ascii(base_url), alloc);
 
     // Absolute URL with scheme?
@@ -804,7 +808,7 @@ Result<String> resolve_url(StringRef base_url, StringRef location, Allocator* al
             }
         }
         if (valid_scheme_chars) {
-            KEEL_TRY(parse_url(location, alloc));
+            KEEL_TRY(parse_url(location, salloc));
             return String::from(location, alloc);
         }
     }
@@ -816,11 +820,11 @@ Result<String> resolve_url(StringRef base_url, StringRef location, Allocator* al
         combined.append(base.scheme.as_ref());
         combined.push_back(':');
         combined.append(location);
-        KEEL_TRY(parse_url(combined.as_ref(), alloc));
+        KEEL_TRY(parse_url(combined.as_ref(), salloc));
         return combined;
     }
 
-    const String origin = format_origin(base, alloc);
+    const String origin = format_origin(base, salloc);
     const usize base_q = base.path_and_query.as_ref().find('?');
     const StringRef base_path = (base_q == StringRef::npos)
         ? base.path_and_query.as_ref()
@@ -855,19 +859,19 @@ Result<String> resolve_url(StringRef base_url, StringRef location, Allocator* al
     const StringRef loc_path = (tail_pos == StringRef::npos) ? location : location.substr(0, tail_pos);
     const StringRef loc_tail = (tail_pos == StringRef::npos) ? StringRef{} : location.substr(tail_pos);
 
-    String merged_path(alloc);
+    String merged_path(salloc);
     if (!loc_path.empty() && loc_path[0] == '/') {
-        merged_path = normalize_url_path(loc_path, alloc);
+        merged_path = normalize_url_path(loc_path, salloc);
     } else {
         const usize last_slash = base_path.rfind('/');
-        String raw_merged(alloc);
+        String raw_merged(salloc);
         if (last_slash == StringRef::npos) {
             raw_merged.push_back('/');
         } else {
             raw_merged.append(base_path.substr(0, last_slash + 1u));
         }
         raw_merged.append(loc_path);
-        merged_path = normalize_url_path(raw_merged.as_ref(), alloc);
+        merged_path = normalize_url_path(raw_merged.as_ref(), salloc);
     }
 
     String out(alloc);
@@ -891,9 +895,13 @@ UrlBuilder::UrlBuilder(StringRef base_url, Allocator* alloc)
     const usize q = base_url.find('?');
     if (q != StringRef::npos) {
         m_base = String::from(base_url.substr(0, q), m_alloc);
-        Array<HttpQueryParam> existing = parse_query_string(base_url.substr(q + 1u), m_alloc);
+        ArenaTemp scratch = get_scratch(m_alloc);
+        Array<HttpQueryParam> existing = parse_query_string(base_url.substr(q + 1u), scratch.allocator());
         for (usize i = 0; i < existing.size(); ++i) {
-            m_params.push_back(keel::move(existing[i]));
+            HttpQueryParam p{};
+            p.key = existing[i].key.clone(m_alloc);
+            p.value = existing[i].value.clone(m_alloc);
+            m_params.push_back(keel::move(p));
         }
     } else {
         m_base = String::from(base_url, m_alloc);
@@ -918,8 +926,9 @@ String UrlBuilder::build(Allocator* alloc) const {
     String out(a);
     out.append(m_base);
     if (!m_params.empty()) {
+        ArenaTemp scratch = get_scratch(a);
         out.push_back('?');
-        out.append(build_query_string(ArrayRef<HttpQueryParam>(m_params), a));
+        out.append(build_query_string(ArrayRef<HttpQueryParam>(m_params), scratch.allocator()));
     }
     if (!m_fragment.empty()) {
         out.push_back('#');
@@ -942,13 +951,15 @@ HttpHeader make_bearer_auth_header(StringRef token, Allocator* alloc) {
 }
 
 HttpHeader make_basic_auth_header(StringRef username, StringRef password, Allocator* alloc) {
-    String combined = String::with_capacity(username.size() + 1u + password.size(), alloc);
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    String combined = String::with_capacity(username.size() + 1u + password.size(), salloc);
     combined.append(username);
     combined.push_back(':');
     combined.append(password);
     const String encoded = base64_encode(
         ByteRef(reinterpret_cast<const u8*>(combined.data()), combined.size()),
-        alloc
+        salloc
     );
     HttpHeader h{};
     h.name = String::from("Authorization", alloc);
@@ -957,6 +968,8 @@ HttpHeader make_basic_auth_header(StringRef username, StringRef password, Alloca
     h.value.append(encoded);
     return h;
 }
+
+MultipartFormData::MultipartFormData() : MultipartFormData(nullptr) {}
 
 MultipartFormData::MultipartFormData(Allocator* alloc)
     : m_alloc(alloc ? alloc : default_allocator()),
@@ -1048,6 +1061,8 @@ struct CookieJar::Impl {
 
     explicit Impl(Allocator* a) : alloc(a), cookies(a) {}
 };
+
+CookieJar::CookieJar() : CookieJar(nullptr) {}
 
 CookieJar::CookieJar(Allocator* alloc) {
     Allocator* a = alloc ? alloc : default_allocator();
@@ -2528,6 +2543,8 @@ struct WebSocketClient::Impl {
     void cleanup_handles() noexcept {}
 #endif
 };
+
+WebSocketClient::WebSocketClient() : WebSocketClient(nullptr) {}
 
 WebSocketClient::WebSocketClient(Allocator* alloc) {
     Allocator* a = alloc ? alloc : default_allocator();

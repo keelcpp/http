@@ -114,7 +114,8 @@ struct MultipartPayload {
 // RFC 7578 multipart/form-data builder with OS-CSPRNG boundary generation.
 class MultipartFormData {
 public:
-    explicit MultipartFormData(Allocator* alloc = nullptr);
+    MultipartFormData();
+    explicit MultipartFormData(Allocator* alloc);
     explicit MultipartFormData(StringRef custom_boundary, Allocator* alloc = nullptr);
 
     MultipartFormData& add_field(StringRef name, StringRef value);
@@ -125,7 +126,7 @@ public:
         StringRef content_type = "application/octet-stream"
     );
 
-    [[nodiscard]] StringRef boundary() const noexcept { return m_boundary.as_ref(); }
+    [[nodiscard]] StringRef boundary() const noexcept KEEL_LIFETIMEBOUND { return m_boundary.as_ref(); }
 
     // Serializes the multipart payload and its matching "multipart/form-data; boundary=..." Content-Type.
     [[nodiscard]] MultipartPayload build(Allocator* alloc = nullptr) const;
@@ -163,7 +164,8 @@ struct HttpCookie {
 // Thread-safe RFC 6265 cookie jar.
 class CookieJar {
 public:
-    explicit CookieJar(Allocator* alloc = nullptr);
+    CookieJar();
+    explicit CookieJar(Allocator* alloc);
     ~CookieJar() noexcept;
 
     CookieJar(const CookieJar&) = delete;
@@ -257,13 +259,13 @@ struct HttpResponse {
         return status_code >= 200 && status_code < 300;
     }
 
-    [[nodiscard]] StringRef body_as_text() const noexcept {
+    [[nodiscard]] StringRef body_as_text() const noexcept KEEL_LIFETIMEBOUND {
         if (body.empty()) return {};
         return StringRef(reinterpret_cast<const char*>(body.data()), body.size());
     }
 
-    [[nodiscard]] StringRef get_header(StringRef name) const noexcept;
-    [[nodiscard]] SmallArray<StringRef, 4> get_headers(StringRef name, Allocator* alloc = nullptr) const;
+    [[nodiscard]] StringRef get_header(StringRef name) const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] SmallArray<StringRef, 4> get_headers(StringRef name, Allocator* alloc = nullptr) const KEEL_LIFETIMEBOUND;
 };
 
 class IHttpClient {
@@ -427,7 +429,7 @@ struct WebSocketMessage {
     explicit WebSocketMessage(Allocator* alloc) noexcept
         : data(alloc) {}
 
-    [[nodiscard]] StringRef as_text() const noexcept {
+    [[nodiscard]] StringRef as_text() const noexcept KEEL_LIFETIMEBOUND {
         if (data.empty()) return {};
         return StringRef(reinterpret_cast<const char*>(data.data()), data.size());
     }
@@ -463,7 +465,8 @@ public:
 
 class WebSocketClient final : public IWebSocketClient {
 public:
-    explicit WebSocketClient(Allocator* alloc = nullptr);
+    WebSocketClient();
+    explicit WebSocketClient(Allocator* alloc);
     ~WebSocketClient() noexcept override;
 
     WebSocketClient(const WebSocketClient&) = delete;
