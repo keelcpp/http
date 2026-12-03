@@ -424,7 +424,7 @@ private:
 
 [[nodiscard]] FixedString<192> format_winhttp_error(StringRef context, DWORD err_code) noexcept {
     char buf[192];
-    const StringRef r = format_buf(buf, "%s (WinHTTP error=%u)", context, static_cast<u32>(err_code));
+    const StringRef r = format_buf(buf, "%s (WinHTTP error=%u)", context, as<u32>(err_code));
     return make_fixed_msg(r);
 }
 
@@ -685,7 +685,7 @@ Result<ParsedUrl> parse_url(StringRef url, Allocator* alloc) {
             if (!port_res.is_ok() || port_res.value() == 0 || port_res.value() > 65535) {
                 return Error{ErrorCode::InvalidArgument};
             }
-            result.port = static_cast<u16>(port_res.value());
+            result.port = as<u16>(port_res.value());
         }
     } else {
         const usize colon_pos = authority.rfind(':');
@@ -696,7 +696,7 @@ Result<ParsedUrl> parse_url(StringRef url, Allocator* alloc) {
             if (!port_res.is_ok() || port_res.value() == 0 || port_res.value() > 65535) {
                 return Error{ErrorCode::InvalidArgument};
             }
-            result.port = static_cast<u16>(port_res.value());
+            result.port = as<u16>(port_res.value());
         } else {
             result.host = String::from(authority, alloc);
         }
@@ -1847,7 +1847,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             const DWORD err_code = GetLastError();
             hop.err = HttpError{
                 .code = map_winhttp_error_code(err_code),
-                .os_error = static_cast<i32>(err_code),
+                .os_error = as<i32>(err_code),
                 .message = format_winhttp_error("WinHttpConnect failed", err_code)
             };
             hop.network_error = true;
@@ -1869,7 +1869,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             const DWORD err_code = GetLastError();
             hop.err = HttpError{
                 .code = map_winhttp_error_code(err_code),
-                .os_error = static_cast<i32>(err_code),
+                .os_error = as<i32>(err_code),
                 .message = format_winhttp_error("WinHttpOpenRequest failed", err_code)
             };
             hop.network_error = true;
@@ -1936,7 +1936,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             const DWORD err_code = GetLastError();
             hop.err = HttpError{
                 .code = map_winhttp_error_code(err_code),
-                .os_error = static_cast<i32>(err_code),
+                .os_error = as<i32>(err_code),
                 .message = format_winhttp_error("WinHttpSendRequest failed", err_code)
             };
             hop.network_error = true;
@@ -1947,7 +1947,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             const DWORD err_code = GetLastError();
             hop.err = HttpError{
                 .code = map_winhttp_error_code(err_code),
-                .os_error = static_cast<i32>(err_code),
+                .os_error = as<i32>(err_code),
                 .message = format_winhttp_error("WinHttpReceiveResponse failed", err_code)
             };
             hop.network_error = true;
@@ -1963,7 +1963,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                 &status_code,
                 &status_size,
                 WINHTTP_NO_HEADER_INDEX)) {
-            response.status_code = static_cast<i32>(status_code);
+            response.status_code = as<i32>(status_code);
         }
 
         parse_winhttp_raw_headers(h_request.get(), response.headers, response.content_type, resp_alloc);
@@ -1986,7 +1986,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                     response.body.clear();
                     hop.err = HttpError{
                         .code = map_winhttp_error_code(err_code),
-                        .os_error = static_cast<i32>(err_code),
+                        .os_error = as<i32>(err_code),
                         .message = format_winhttp_error("WinHttpQueryDataAvailable failed", err_code)
                     };
                     hop.network_error = true;
@@ -2014,7 +2014,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         response.body.clear();
                         hop.err = HttpError{
                             .code = map_winhttp_error_code(err_code),
-                            .os_error = static_cast<i32>(err_code),
+                            .os_error = as<i32>(err_code),
                             .message = format_winhttp_error("WinHttpReadData failed", err_code)
                         };
                         hop.network_error = true;
@@ -2026,7 +2026,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         break;
                     }
                     if (dw_downloaded > request.max_response_bytes ||
-                        response.bytes_received > request.max_response_bytes - static_cast<usize>(dw_downloaded)) {
+                        response.bytes_received > request.max_response_bytes - as<usize>(dw_downloaded)) {
                         response.body.clear();
                         hop.err = HttpError{
                             .code = ErrorCode::Overflow,
@@ -2036,9 +2036,9 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                         stop = true;
                         break;
                     }
-                    response.bytes_received += static_cast<usize>(dw_downloaded);
+                    response.bytes_received += as<usize>(dw_downloaded);
                     if (allow_stream_body) {
-                        if (!on_chunk(ByteRef(stack_buf, static_cast<usize>(dw_downloaded)))) {
+                        if (!on_chunk(ByteRef(stack_buf, as<usize>(dw_downloaded)))) {
                             hop.err = HttpError{
                                 .code = ErrorCode::Cancelled,
                                 .message = make_fixed_msg("Aborted by response chunk callback")
@@ -2048,7 +2048,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                             break;
                         }
                     } else {
-                        response.body.append(ByteRef(stack_buf, static_cast<usize>(dw_downloaded)));
+                        response.body.append(ByteRef(stack_buf, as<usize>(dw_downloaded)));
                     }
                     remaining -= dw_downloaded;
                 }
@@ -2097,7 +2097,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             return hop;
         }
 
-        response.status_code = static_cast<i32>(fetch->status);
+        response.status_code = as<i32>(fetch->status);
         if (response.status_code == 0) {
             emscripten_fetch_close(fetch);
             hop.err = HttpError{
@@ -2108,7 +2108,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             return hop;
         }
         if (fetch->data && fetch->numBytes > 0) {
-            const usize nbytes = static_cast<usize>(fetch->numBytes);
+            const usize nbytes = as<usize>(fetch->numBytes);
             if (nbytes <= request.max_response_bytes) {
                 response.bytes_received = nbytes;
                 const auto* bytes = reinterpret_cast<const u8*>(fetch->data);
@@ -2199,7 +2199,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
                 ctx->decided_skip = true;
                 long code = 0; // keel-lint: ignore
                 curl_easy_getinfo(ctx->curl_handle, CURLINFO_RESPONSE_CODE, &code);
-                const i32 status = static_cast<i32>(code);
+                const i32 status = as<i32>(code);
                 if (ctx->follow_redirects && is_redirect_status(status) && ctx->redirects_done < ctx->max_redirects) {
                     if (!ctx->resp->get_header("Location").empty()) {
                         ctx->skip_body = true;
@@ -2324,33 +2324,33 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         if (res == CURLE_OK) {
             long http_code = 0; // keel-lint: ignore
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            response.status_code = static_cast<i32>(http_code);
+            response.status_code = as<i32>(http_code);
         } else if (write_ctx.overflow) {
             response.body.clear();
             hop.err = HttpError{
                 .code = ErrorCode::Overflow,
-                .os_error = static_cast<i32>(res),
+                .os_error = as<i32>(res),
                 .message = make_fixed_msg("Response exceeded max_response_bytes limit")
             };
             hop.overflow = true;
         } else if (write_ctx.cancelled) {
             hop.err = HttpError{
                 .code = ErrorCode::Cancelled,
-                .os_error = static_cast<i32>(res),
+                .os_error = as<i32>(res),
                 .message = make_fixed_msg("Request cancelled")
             };
             hop.aborted = true;
         } else if (write_ctx.aborted) {
             hop.err = HttpError{
                 .code = ErrorCode::Cancelled,
-                .os_error = static_cast<i32>(res),
+                .os_error = as<i32>(res),
                 .message = make_fixed_msg("Aborted by response chunk callback")
             };
             hop.aborted = true;
         } else {
             hop.err = HttpError{
                 .code = (res == CURLE_OPERATION_TIMEDOUT) ? ErrorCode::TimedOut : ErrorCode::IoError,
-                .os_error = static_cast<i32>(res),
+                .os_error = as<i32>(res),
                 .message = make_fixed_msg(curl_easy_strerror(res))
             };
             hop.network_error = true;
@@ -2692,7 +2692,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WinHttpOpen failed for WebSocket", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     const i32 conn_t = as<i32>(keel::max<u32>(500u, options.connect_timeout_ms));
@@ -2711,7 +2711,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WinHttpConnect failed for WebSocket", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     const WideBuffer w_path = utf8_to_wide(parsed.path_and_query.as_ref());
@@ -2729,7 +2729,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WinHttpOpenRequest failed for WebSocket", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     if (parsed.is_secure && !options.verify_tls_peer) {
@@ -2745,7 +2745,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET failed", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     WideBuffer extra_headers;
@@ -2772,7 +2772,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WebSocket HTTP upgrade handshake failed", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     DWORD status_code = 0;
@@ -2788,9 +2788,9 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         char buf[128];
-        const StringRef r = format_buf(buf, "WebSocket upgrade rejected by server (HTTP %u)", static_cast<u32>(status_code));
+        const StringRef r = format_buf(buf, "WebSocket upgrade rejected by server (HTTP %u)", as<u32>(status_code));
         m_impl->last_error = make_fixed_msg(r);
-        return Error{ErrorCode::IoError, static_cast<i32>(status_code)};
+        return Error{ErrorCode::IoError, as<i32>(status_code)};
     }
 
     ScopedWinHttpHandle h_websocket(WinHttpWebSocketCompleteUpgrade(h_request.get(), 0));
@@ -2801,7 +2801,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         LockGuard<Mutex> lk(m_impl->mutex);
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = format_winhttp_error("WinHttpWebSocketCompleteUpgrade failed", err);
-        return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+        return Error{map_winhttp_error_code(err), as<i32>(err)};
     }
 
     {
@@ -2851,8 +2851,8 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
             msg.type = ev->isText ? WebSocketFrameType::Text : WebSocketFrameType::Binary;
             msg.data = Array<u8>(self->alloc);
             const usize len = (ev->isText && ev->numBytes > 0 && ev->data[ev->numBytes - 1] == 0)
-                ? static_cast<usize>(ev->numBytes - 1)
-                : static_cast<usize>(ev->numBytes);
+                ? as<usize>(ev->numBytes - 1)
+                : as<usize>(ev->numBytes);
             msg.data.append(ByteRef(ev->data, len));
             self->incoming_queue.push_back(keel::move(msg));
         }
@@ -2928,7 +2928,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         m_impl->state = WebSocketState::Error;
         m_impl->last_error = make_fixed_msg(curl_easy_strerror(res));
         curl_easy_cleanup(curl);
-        return Error{res == CURLE_OPERATION_TIMEDOUT ? ErrorCode::TimedOut : ErrorCode::IoError, static_cast<i32>(res)};
+        return Error{res == CURLE_OPERATION_TIMEDOUT ? ErrorCode::TimedOut : ErrorCode::IoError, as<i32>(res)};
     }
 
     {
@@ -2963,7 +2963,7 @@ Error WebSocketClient::send_text(StringRef text) {
         const_cast<char*>(text.data()),
         static_cast<DWORD>(text.size())
     );
-    return (err == NO_ERROR) ? Error::ok() : Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+    return (err == NO_ERROR) ? Error::ok() : Error{map_winhttp_error_code(err), as<i32>(err)};
 #elif defined(__EMSCRIPTEN__)
     LockGuard<Mutex> lk(m_impl->mutex);
     if (m_impl->state != WebSocketState::Connected || m_impl->ws_handle <= 0) return Error{ErrorCode::IoError};
@@ -2976,7 +2976,7 @@ Error WebSocketClient::send_text(StringRef text) {
     if (m_impl->state != WebSocketState::Connected || !m_impl->curl) return Error{ErrorCode::IoError};
     usize sent = 0;
     const CURLcode res = curl_ws_send(m_impl->curl, text.data(), text.size(), &sent, 0, CURLWS_TEXT);
-    return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, static_cast<i32>(res)};
+    return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
 #else
     (void)text;
     return Error{ErrorCode::NotSupported};
@@ -2999,7 +2999,7 @@ Error WebSocketClient::send_binary(ByteRef payload) {
         const_cast<u8*>(payload.data()),
         static_cast<DWORD>(payload.size())
     );
-    return (err == NO_ERROR) ? Error::ok() : Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+    return (err == NO_ERROR) ? Error::ok() : Error{map_winhttp_error_code(err), as<i32>(err)};
 #elif defined(__EMSCRIPTEN__)
     LockGuard<Mutex> lk(m_impl->mutex);
     if (m_impl->state != WebSocketState::Connected || m_impl->ws_handle <= 0) return Error{ErrorCode::IoError};
@@ -3013,7 +3013,7 @@ Error WebSocketClient::send_binary(ByteRef payload) {
     if (m_impl->state != WebSocketState::Connected || !m_impl->curl) return Error{ErrorCode::IoError};
     usize sent = 0;
     const CURLcode res = curl_ws_send(m_impl->curl, payload.data(), payload.size(), &sent, 0, CURLWS_BINARY);
-    return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, static_cast<i32>(res)};
+    return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
 #else
     (void)payload;
     return Error{ErrorCode::NotSupported};
@@ -3053,10 +3053,10 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
             LockGuard<Mutex> lk(m_impl->mutex);
             m_impl->last_error = format_winhttp_error("WinHttpWebSocketReceive failed", err);
             if (err == ERROR_WINHTTP_TIMEOUT) {
-                return Error{ErrorCode::TimedOut, static_cast<i32>(err)};
+                return Error{ErrorCode::TimedOut, as<i32>(err)};
             }
             m_impl->state = WebSocketState::Error;
-            return Error{map_winhttp_error_code(err), static_cast<i32>(err)};
+            return Error{map_winhttp_error_code(err), as<i32>(err)};
         }
 
         if (buf_type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
@@ -3066,7 +3066,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
             WinHttpWebSocketQueryCloseStatus(h_ws, &status, reason_buf, sizeof(reason_buf), &reason_consumed);
             out_message.type = WebSocketFrameType::Close;
             out_message.close_status = status;
-            out_message.data.append(ByteRef(reinterpret_cast<const u8*>(reason_buf), static_cast<usize>(reason_consumed)));
+            out_message.data.append(ByteRef(reinterpret_cast<const u8*>(reason_buf), as<usize>(reason_consumed)));
             LockGuard<Mutex> lk(m_impl->mutex);
             m_impl->state = WebSocketState::Disconnected;
             return Error::ok();
@@ -3079,7 +3079,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
             return Error{ErrorCode::Overflow};
         }
 
-        out_message.data.append(ByteRef(chunk, static_cast<usize>(bytes_read)));
+        out_message.data.append(ByteRef(chunk, as<usize>(bytes_read)));
         if (buf_type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
             out_message.type = WebSocketFrameType::Text;
             return Error::ok();
@@ -3123,7 +3123,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
             if (res != CURLE_OK && res != CURLE_AGAIN) {
                 m_impl->state = WebSocketState::Error;
                 m_impl->last_error = make_fixed_msg(curl_easy_strerror(res));
-                return Error{ErrorCode::IoError, static_cast<i32>(res)};
+                return Error{ErrorCode::IoError, as<i32>(res)};
             }
             if (res == CURLE_OK && !meta) {
                 m_impl->state = WebSocketState::Error;
