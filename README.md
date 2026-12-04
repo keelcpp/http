@@ -2,6 +2,12 @@
 
 **keel-http** is a lightweight, zero-STL-header C++20 HTTP/HTTPS and WebSocket client library built on top of [**keel**](https://github.com/keelcpp/keel) and licensed under **0BSD**.
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Features
 
 - **Featherweight Public Header (`keel/http.h`)**: Zero STL headers, verified by `test_guidelines_headers` under both MSVC and ClangCL, compiles cleanly under `-fno-exceptions -fno-rtti`.
