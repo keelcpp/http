@@ -2366,6 +2366,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         (void)method;
         (void)headers;
         (void)body;
+        (void)on_chunk;
         (void)allow_stream_body;
         (void)will_skip_body;
         hop.err = HttpError{
@@ -2667,7 +2668,6 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         m_impl->last_error = make_fixed_msg("Invalid WebSocket URL (expected ws:// or wss://)");
         return Error{ErrorCode::InvalidArgument};
     }
-    const ParsedUrl& parsed = parsed_r.value();
 
     {
         LockGuard<Mutex> lk(m_impl->mutex);
@@ -2679,6 +2679,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
     }
 
 #if defined(_WIN32)
+    const ParsedUrl& parsed = parsed_r.value();
     const WideBuffer w_ua = utf8_to_wide(options.user_agent.empty() ? StringRef("keel-http/1.0") : options.user_agent.as_ref());
     ScopedWinHttpHandle h_session(WinHttpOpen(
         w_ua.c_str(),
