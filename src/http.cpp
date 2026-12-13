@@ -1654,7 +1654,7 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
 
     const Error close_err = file.close();
     if (disk_err.is_err() || close_err.is_err()) {
-        (void)fs_remove(dest_path);
+        keel::discard(fs_remove(dest_path));
         const Error e = disk_err.is_err() ? disk_err : close_err;
         return HttpError{
             .code = e.code,
@@ -1665,11 +1665,11 @@ Result<HttpResponse, HttpError> HttpClient::download_to_file(
         };
     }
     if (res.is_err()) {
-        (void)fs_remove(dest_path);
+        keel::discard(fs_remove(dest_path));
         return res;
     }
     if (!res.value().is_success()) {
-        (void)fs_remove(dest_path);
+        keel::discard(fs_remove(dest_path));
     }
     return res;
 }
@@ -2057,8 +2057,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         }
 
 #elif defined(__EMSCRIPTEN__)
-        (void)parsed;
-        (void)will_skip_body;
+        keel::unused(parsed, will_skip_body);
         emscripten_fetch_attr_t attr;
         emscripten_fetch_attr_init(&attr);
         const StringRef m_str = http_method_to_cstr(method);
@@ -2134,7 +2133,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         emscripten_fetch_close(fetch);
 
 #elif defined(KEEL_HTTP_HAS_CURL)
-        (void)parsed;
+        keel::unused(parsed);
         if (!m_impl) {
             hop.err = HttpError{
                 .code = ErrorCode::IoError,
@@ -2360,15 +2359,9 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             curl_slist_free_all(header_list);
         }
         m_impl->release_handle(curl);
-        (void)will_skip_body;
+        keel::unused(will_skip_body);
 #else
-        (void)parsed;
-        (void)method;
-        (void)headers;
-        (void)body;
-        (void)on_chunk;
-        (void)allow_stream_body;
-        (void)will_skip_body;
+        keel::unused(parsed, method, headers, body, on_chunk, allow_stream_body, will_skip_body);
         hop.err = HttpError{
             .code = ErrorCode::NotSupported,
             .message = make_fixed_msg("No HTTP backend compiled for this platform")
@@ -2940,7 +2933,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
     }
     return Error::ok();
 #else
-    (void)options;
+    keel::unused(options);
     LockGuard<Mutex> lk(m_impl->mutex);
     m_impl->state = WebSocketState::Error;
     m_impl->last_error = make_fixed_msg("WebSocket backend not available in this build");
@@ -2979,7 +2972,7 @@ Error WebSocketClient::send_text(StringRef text) {
     const CURLcode res = curl_ws_send(m_impl->curl, text.data(), text.size(), &sent, 0, CURLWS_TEXT);
     return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
 #else
-    (void)text;
+    keel::unused(text);
     return Error{ErrorCode::NotSupported};
 #endif
 }
@@ -3016,7 +3009,7 @@ Error WebSocketClient::send_binary(ByteRef payload) {
     const CURLcode res = curl_ws_send(m_impl->curl, payload.data(), payload.size(), &sent, 0, CURLWS_BINARY);
     return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
 #else
-    (void)payload;
+    keel::unused(payload);
     return Error{ErrorCode::NotSupported};
 #endif
 }
@@ -3092,7 +3085,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
     }
 
 #elif defined(__EMSCRIPTEN__)
-    (void)timeout_ms;
+    keel::unused(timeout_ms);
     LockGuard<Mutex> lk(m_impl->mutex);
     if (is_cancelled(m_impl->cancel)) return Error{ErrorCode::Cancelled};
     if (m_impl->incoming_queue.empty()) return Error{ErrorCode::WouldBlock};
@@ -3156,7 +3149,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
         }
     }
 #else
-    (void)timeout_ms;
+    keel::unused(timeout_ms);
     return Error{ErrorCode::NotSupported};
 #endif
 }
@@ -3208,11 +3201,9 @@ void WebSocketClient::close(u16 status_code, StringRef reason) noexcept {
     }
     m_impl->cleanup_handles();
     m_impl->state = WebSocketState::Disconnected;
-    (void)status_code;
-    (void)reason;
+    keel::unused(status_code, reason);
 #else
-    (void)status_code;
-    (void)reason;
+    keel::unused(status_code, reason);
     LockGuard<Mutex> lk(m_impl->mutex);
     m_impl->state = WebSocketState::Disconnected;
 #endif

@@ -776,7 +776,7 @@ keel::i32 run_integration_suite(
             }
             CHECK(eq);
         }
-        (void)keel::fs_remove(dst.as_ref());
+        keel::discard(keel::fs_remove(dst.as_ref()));
 
         const keel::String dst404 = keel::path_join(temp_dir, "should_not_exist.bin");
         const auto dl_404 = client.download_to_file(url_of("/not-found"), dst404.as_ref(), {}, 5000);
