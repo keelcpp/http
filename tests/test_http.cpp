@@ -148,7 +148,8 @@ void test_url_parser_and_encoding() {
     // RFC 3986 relative URL resolution.
     const keel::StringRef base = "https://example.com:8443/a/b/c/d?old=1";
     CHECK(resolve_url(base, "http://other.test/x", alloc).value() == "http://other.test/x");
-    CHECK(resolve_url(base, "//cdn.example.com/img.png", alloc).value() == "https://cdn.example.com/img.png");
+    const keel::StringRef scheme_rel = "//cdn.example.com/img.png";
+    CHECK(resolve_url(base, scheme_rel, alloc).value() == "https://cdn.example.com/img.png");
     CHECK(resolve_url(base, "/root/file", alloc).value() == "https://example.com:8443/root/file");
     CHECK(resolve_url(base, "e", alloc).value() == "https://example.com:8443/a/b/c/e");
     CHECK(resolve_url(base, "../g", alloc).value() == "https://example.com:8443/a/b/g");
