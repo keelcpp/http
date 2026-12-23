@@ -2,6 +2,13 @@
 #include "keel/arena.h"
 #include "keel/format.h"
 #include "keel/fs.h"
+#if !defined(__EMSCRIPTEN__)
+#include "keel/net/addr.h"
+#include "keel/net/stream.h"
+#include "keel/net/tcp.h"
+#include "keel/net/tls.h"
+#include "keel/thread.h"
+#endif
 #include "keel/time.h"
 
 namespace {
@@ -848,6 +855,329 @@ keel::i32 run_integration_suite(
     return 1;
 }
 
+#if !defined(__EMSCRIPTEN__)
+void test_http_server_and_keel_net_tls() {
+    auto handler = [](const HttpServerRequest& req, HttpServerResponse& resp) {
+        if (req.path == "/hello") {
+            resp.status_code = 200;
+            resp.set_header("X-Keel-Tls", req.is_tls ? "yes" : "no");
+            resp.set_text("hello from keel http server");
+        } else if (req.path == "/api/echo" && req.method == HttpMethod::Post) {
+            resp.status_code = 200;
+            resp.set_bytes(req.body.as_ref(), "application/octet-stream");
+        } else if (req.path == "/big.bin") {
+            keel::Array<keel::u8> payload;
+            payload.resize(65536u);
+            for (keel::usize i = 0u; i < payload.size(); ++i) {
+                payload[i] = keel::as<keel::u8>((i * 37u + 11u) & 0xFFu);
+            }
+            resp.status_code = 200;
+            resp.set_bytes(payload.as_ref(), "application/octet-stream");
+        } else {
+            resp.status_code = 404;
+            resp.set_text("not found");
+        }
+    };
+
+    // 1. Plain HTTP server + KeelNet client
+    {
+        HttpServerConfig scfg{};
+        scfg.bind_host = keel::String::from("127.0.0.1");
+        scfg.port = 0u;
+        auto srv_r = HttpServer::create(scfg, handler);
+        CHECK(srv_r.is_ok());
+        if (srv_r.is_err()) return;
+        HttpServer srv = keel::move(srv_r.value());
+        CHECK(srv.start().is_ok());
+        CHECK(srv.is_running() && !srv.is_tls());
+        const keel::u16 port = srv.port();
+        CHECK(port != 0u);
+
+        HttpClient cli;
+        cli.set_force_keel_net(true);
+        keel::String url;
+        keel::format_into(url, "http://127.0.0.1:{}/hello", keel::as<keel::u32>(port));
+        auto gr = cli.get(url.as_ref());
+        CHECK(gr.is_ok() && gr.value().status_code == 200);
+        if (gr.is_ok()) {
+            CHECK(gr.value().body_as_text() == "hello from keel http server");
+            CHECK(gr.value().get_header("X-Keel-Tls") == "no");
+        }
+        srv.stop();
+    }
+
+    // 2. HTTPS server (Native TLS 1.3 P-256) + KeelNet CA-pinned client + untrusted rejection + WinHTTP interop
+    keel::net::set_preferred_tls_backend(keel::net::TlsBackendKind::Native);
+    auto cert_r = keel::net::generate_self_signed_cert("localhost");
+    keel::net::set_preferred_tls_backend(keel::net::TlsBackendKind::None);
+    CHECK(cert_r.is_ok());
+    if (cert_r.is_err()) return;
+    const auto& cert = cert_r.value();
+
+    HttpServerConfig scfg{};
+    scfg.bind_host = keel::String::from("127.0.0.1");
+    scfg.port = 0u;
+    scfg.cert_chain_pem = cert.cert_pem.clone();
+    scfg.private_key_pem = cert.private_key_pem.clone();
+    auto srv_r = HttpServer::create(scfg, handler);
+    CHECK(srv_r.is_ok());
+    if (srv_r.is_err()) return;
+    HttpServer srv = keel::move(srv_r.value());
+    CHECK(srv.start().is_ok());
+    CHECK(srv.is_running() && srv.is_tls());
+    const keel::u16 port = srv.port();
+
+    keel::String base;
+    keel::format_into(base, "https://localhost:{}", keel::as<keel::u32>(port));
+
+    // 2a. KeelNet client with pinned CA PEM
+    {
+        HttpClient cli;
+        cli.set_force_keel_net(true);
+        cli.set_ca_cert_pem(cert.cert_pem.as_ref());
+
+        keel::String u_hello = base.clone();
+        u_hello.append("/hello");
+        auto gr = cli.get(u_hello.as_ref());
+        CHECK(gr.is_ok() && gr.value().status_code == 200);
+        if (gr.is_ok()) {
+            CHECK(gr.value().body_as_text() == "hello from keel http server");
+            CHECK(gr.value().get_header("X-Keel-Tls") == "yes");
+        }
+
+        keel::String u_echo = base.clone();
+        u_echo.append("/api/echo");
+        const keel::u8 body_bytes[] = "keel-https-echo-payload-12345";
+        auto pr = cli.post(u_echo.as_ref(), keel::ByteRef(body_bytes, sizeof(body_bytes) - 1u));
+        CHECK(pr.is_ok() && pr.value().status_code == 200);
+        if (pr.is_ok()) {
+            CHECK(pr.value().body_as_text() == "keel-https-echo-payload-12345");
+        }
+
+        keel::String u_big = base.clone();
+        u_big.append("/big.bin");
+        const auto td = keel::fs_temp_dir();
+        CHECK(td.is_ok());
+        const keel::String tmp_file = keel::path_join(td.is_ok() ? td.value().as_ref() : keel::StringRef("."), "keel_http_tls_64k.bin");
+        auto dl = cli.download_to_file(u_big.as_ref(), tmp_file.as_ref(), {}, 10000u);
+        CHECK(dl.is_ok() && dl.value().status_code == 200);
+        auto disk = keel::fs_read_file(tmp_file.as_ref());
+        CHECK(disk.is_ok() && disk.value().size() == 65536u);
+        if (disk.is_ok() && disk.value().size() == 65536u) {
+            bool ok = true;
+            for (keel::usize i = 0u; i < 65536u; ++i) {
+                if (disk.value()[i] != keel::as<keel::u8>((i * 37u + 11u) & 0xFFu)) { ok = false; break; }
+            }
+            CHECK(ok);
+        }
+        keel::discard(keel::fs_remove(tmp_file.as_ref()));
+    }
+
+    // 2b. Untrusted KeelNet client (no CA PEM, verify_tls_peer = true) MUST reject self-signed cert
+    {
+        HttpClient bad_cli;
+        bad_cli.set_force_keel_net(true);
+        HttpRequest req{};
+        req.url = base.clone();
+        req.url.append("/hello");
+        req.verify_tls_peer = true;
+        auto br = bad_cli.execute(req);
+        CHECK(br.is_err());
+        if (br.is_err()) {
+            CHECK(br.error().code == keel::ErrorCode::VerificationFailed);
+        }
+    }
+
+    // 2c. Default OS backend (WinHTTP on Windows) talking to Native TLS 1.3 HttpServer
+    {
+        HttpClient os_cli;
+        HttpRequest req{};
+        req.url = base.clone();
+        req.url.append("/hello");
+        req.verify_tls_peer = false;
+        auto or_res = os_cli.execute(req);
+        CHECK(or_res.is_ok() && or_res.value().status_code == 200);
+        if (or_res.is_ok()) {
+            CHECK(or_res.value().get_header("X-Keel-Tls") == "yes");
+        }
+    }
+
+    // 2d. HTTP/1.1 request smuggling protections (RFC 9112 §6.3 & §7.1)
+    {
+        auto send_raw_expect_400 = [&](keel::StringRef raw_req) {
+            auto tcp_r = keel::net::TcpStream::connect(keel::net::SocketAddr(keel::net::Ipv4Addr::loopback(), port));
+            CHECK(tcp_r.is_ok());
+            if (tcp_r.is_err()) return;
+            keel::net::TcpStream s = keel::move(tcp_r.value());
+            keel::net::TlsClientConfig tcfg{};
+            tcfg.verify_mode = keel::net::TlsVerifyMode::Peer;
+            tcfg.ca_cert_pem = cert.cert_pem.as_ref();
+            keel::net::NetStream ns(keel::move(s));
+            CHECK(ns.upgrade_client("localhost", tcfg).is_ok());
+            CHECK(ns.write_str(raw_req).is_ok());
+            keel::net::LineReader lr(4096u);
+            keel::String status_line;
+            auto lr_r = lr.read_line(ns, status_line, 4096u);
+            CHECK(lr_r.is_ok() && lr_r.value());
+            CHECK(status_line.as_ref().contains(" 400 "));
+            keel::discard(ns.close());
+        };
+        send_raw_expect_400("POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n");
+        send_raw_expect_400("POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\nhello");
+        send_raw_expect_400("POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\n");
+    }
+
+    srv.stop();
+
+    // 3. WebSocketClient wss:// with custom ca_cert_pem over Native TLS 1.3
+    {
+        auto b64_enc = [](keel::ByteRef in) -> keel::String {
+            static constexpr char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            keel::String out;
+            keel::usize i = 0u;
+            while (i + 3u <= in.size()) {
+                const keel::u32 v = (keel::as<keel::u32>(in[i]) << 16u) |
+                                    (keel::as<keel::u32>(in[i + 1u]) << 8u) |
+                                    keel::as<keel::u32>(in[i + 2u]);
+                out.push_back(kA[(v >> 18u) & 0x3Fu]);
+                out.push_back(kA[(v >> 12u) & 0x3Fu]);
+                out.push_back(kA[(v >> 6u) & 0x3Fu]);
+                out.push_back(kA[v & 0x3Fu]);
+                i += 3u;
+            }
+            if (i < in.size()) {
+                const keel::u32 v = (keel::as<keel::u32>(in[i]) << 16u) |
+                                    ((i + 1u < in.size()) ? (keel::as<keel::u32>(in[i + 1u]) << 8u) : 0u);
+                out.push_back(kA[(v >> 18u) & 0x3Fu]);
+                out.push_back(kA[(v >> 12u) & 0x3Fu]);
+                out.push_back((i + 1u < in.size()) ? kA[(v >> 6u) & 0x3Fu] : '=');
+                out.push_back('=');
+            }
+            return out;
+        };
+        auto sha1_20 = [](keel::ByteRef data, keel::u8 out[20]) {
+            auto rotl = [](keel::u32 x, keel::u32 n) noexcept -> keel::u32 { return (x << n) | (x >> (32u - n)); };
+            keel::u32 h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+            keel::Array<keel::u8> m;
+            m.append(data);
+            const keel::u64 bits = keel::as<keel::u64>(data.size()) * 8u;
+            m.push_back(0x80u);
+            while ((m.size() % 64u) != 56u) m.push_back(0u);
+            for (keel::usize i = 0u; i < 8u; ++i) m.push_back(keel::as<keel::u8>((bits >> (56u - i * 8u)) & 0xFFu));
+            for (keel::usize off = 0u; off < m.size(); off += 64u) {
+                keel::u32 w[80]{};
+                for (keel::usize i = 0u; i < 16u; ++i) {
+                    w[i] = (keel::as<keel::u32>(m[off + i * 4u]) << 24u) |
+                           (keel::as<keel::u32>(m[off + i * 4u + 1u]) << 16u) |
+                           (keel::as<keel::u32>(m[off + i * 4u + 2u]) << 8u) |
+                           keel::as<keel::u32>(m[off + i * 4u + 3u]);
+                }
+                for (keel::usize i = 16u; i < 80u; ++i) w[i] = rotl(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+                keel::u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+                for (keel::usize i = 0u; i < 80u; ++i) {
+                    keel::u32 f = 0u, k = 0u;
+                    if (i < 20u) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+                    else if (i < 40u) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+                    else if (i < 60u) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+                    else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+                    const keel::u32 t = rotl(a, 5u) + f + e + k + w[i];
+                    e = d; d = c; c = rotl(b, 30u); b = a; a = t;
+                }
+                h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+            }
+            for (keel::usize i = 0u; i < 5u; ++i) {
+                out[i * 4u + 0u] = keel::as<keel::u8>((h[i] >> 24u) & 0xFFu);
+                out[i * 4u + 1u] = keel::as<keel::u8>((h[i] >> 16u) & 0xFFu);
+                out[i * 4u + 2u] = keel::as<keel::u8>((h[i] >> 8u) & 0xFFu);
+                out[i * 4u + 3u] = keel::as<keel::u8>(h[i] & 0xFFu);
+            }
+        };
+
+        keel::StringRef alpn[] = {"http/1.1"};
+        keel::net::TlsServerConfig tcfg{};
+        tcfg.cert_chain_pem = cert.cert_pem.as_ref();
+        tcfg.private_key_pem = cert.private_key_pem.as_ref();
+        tcfg.alpn_protocols = keel::ArrayRef<keel::StringRef>(alpn, 1u);
+        keel::net::set_preferred_tls_backend(keel::net::TlsBackendKind::Native);
+        auto sctx_r = keel::net::TlsServerContext::create(tcfg);
+        keel::net::set_preferred_tls_backend(keel::net::TlsBackendKind::None);
+        CHECK(sctx_r.is_ok());
+        auto lres = keel::net::TcpListener::bind(keel::net::SocketAddr(keel::net::Ipv4Addr::loopback(), 0u));
+        CHECK(lres.is_ok());
+        if (sctx_r.is_ok() && lres.is_ok()) {
+            keel::net::TlsServerContext sctx = keel::move(sctx_r.value());
+            keel::net::TcpListener lis = keel::move(lres.value());
+            const keel::u16 ws_port = lis.local_addr().value().port;
+            auto thr = keel::Thread::spawn([&lis, &sctx, &b64_enc, &sha1_20]() {
+                auto ar = lis.accept(5000u);
+                if (ar.is_err()) return;
+                keel::net::NetStream ns(keel::move(ar.value()));
+                if (ns.upgrade_server(sctx).is_err()) return;
+                keel::net::LineReader lr(4096u);
+                keel::String line, ws_key;
+                if (lr.read_line(ns, line, 4096u).is_err()) return;
+                for (;;) {
+                    auto hr = lr.read_line(ns, line, 4096u);
+                    if (hr.is_err() || !hr.value() || line.empty()) break;
+                    const keel::usize c = line.as_ref().find(':');
+                    if (c != keel::StringRef::npos) {
+                        keel::StringRef k = line.as_ref().substr(0u, c);
+                        keel::StringRef v = line.as_ref().substr(c + 1u);
+                        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v = v.substr(1u);
+                        if (k == "Sec-WebSocket-Key") ws_key = keel::String::from(v);
+                    }
+                }
+                keel::String combined = ws_key.clone();
+                combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                keel::u8 dig[20]{};
+                sha1_20(keel::ByteRef(reinterpret_cast<const keel::u8*>(combined.data()), combined.size()), dig);
+                const keel::String accept = b64_enc(keel::ByteRef(dig, 20u));
+                keel::String resp;
+                keel::format_into(resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept.as_ref());
+                if (ns.write_str(resp.as_ref()).is_err()) return;
+                // Echo one text frame and one binary frame.
+                for (keel::u32 fi = 0u; fi < 2u; ++fi) {
+                    keel::u8 fh[2]{};
+                    if (lr.read_exact(ns, keel::MutByteRef(fh, 2u)).is_err()) break;
+                    const keel::u8 op = keel::as<keel::u8>(fh[0] & 0x0Fu);
+                    const keel::usize len = keel::as<keel::usize>(fh[1] & 0x7Fu);
+                    keel::u8 mask[4]{};
+                    if (lr.read_exact(ns, keel::MutByteRef(mask, 4u)).is_err()) break;
+                    keel::Array<keel::u8> payload;
+                    payload.resize(len);
+                    if (len > 0u && lr.read_exact(ns, payload.as_mut_ref()).is_err()) break;
+                    for (keel::usize i = 0u; i < len; ++i) payload[i] ^= mask[i & 3u];
+                    keel::u8 out_h[2] = {keel::as<keel::u8>(0x80u | op), keel::as<keel::u8>(len)};
+                    keel::discard(ns.write_all(keel::ByteRef(out_h, 2u)));
+                    if (len > 0u) keel::discard(ns.write_all(payload.as_ref()));
+                }
+                keel::discard(ns.close());
+            });
+            CHECK(thr.is_ok());
+
+            keel::String ws_url;
+            keel::format_into(ws_url, "wss://localhost:{}/ws", keel::as<keel::u32>(ws_port));
+            WebSocketConnectOptions wopt{};
+            wopt.ca_cert_pem = cert.cert_pem.clone();
+            wopt.verify_tls_peer = true;
+            WebSocketClient ws;
+            CHECK(ws.connect(ws_url.as_ref(), wopt).is_ok());
+            CHECK(ws.state() == WebSocketState::Connected);
+            CHECK(ws.send_text("hello-wss").is_ok());
+            auto m1 = ws.receive(5000u);
+            CHECK(m1.is_ok() && m1.value().type == WebSocketFrameType::Text && m1.value().as_text() == "hello-wss");
+            const keel::u8 bin[4] = {1u, 2u, 3u, 4u};
+            CHECK(ws.send_binary(keel::ByteRef(bin, 4u)).is_ok());
+            auto m2 = ws.receive(5000u);
+            CHECK(m2.is_ok() && m2.value().type == WebSocketFrameType::Binary &&
+                  m2.value().data.size() == 4u && keel::mem_cmp(m2.value().data.data(), bin, 4u) == 0);
+            ws.close();
+            if (thr.is_ok()) thr.value().join();
+        }
+    }
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -871,6 +1201,9 @@ int main(int argc, char** argv) {
     test_cookie_jar();
     test_http_types_and_mock();
     test_clients_lifecycle();
+#if !defined(__EMSCRIPTEN__)
+    test_http_server_and_keel_net_tls();
+#endif
 
     if (g_failures == 0) {
         keel::println("All keel_http tests passed.");

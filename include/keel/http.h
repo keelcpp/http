@@ -3,6 +3,7 @@
 #include "keel/array.h"
 #include "keel/atomic.h"
 #include "keel/error.h"
+#include "keel/function.h"
 #include "keel/function_ref.h"
 #include "keel/result.h"
 #include "keel/small_array.h"
@@ -323,6 +324,14 @@ public:
     void set_cookie_jar(CookieJar* jar) noexcept;
     [[nodiscard]] CookieJar* cookie_jar() const noexcept;
 
+    // Optional PEM CA bundle for HTTPS verification (routes HTTPS through pure keel::net + Native TLS 1.3).
+    void set_ca_cert_pem(StringRef pem);
+    [[nodiscard]] StringRef ca_cert_pem() const noexcept KEEL_LIFETIMEBOUND;
+
+    // Forces the pure keel::net + Native TLS 1.3 HTTP backend even on platforms with WinHTTP/libcurl.
+    void set_force_keel_net(bool enabled) noexcept;
+    [[nodiscard]] bool force_keel_net() const noexcept;
+
     // Thread-safe synchronous HTTP/HTTPS execution reusing the underlying OS session pool.
     [[nodiscard]] Result<HttpResponse, HttpError> execute(
         const HttpRequest& request,
@@ -481,15 +490,17 @@ struct WebSocketMessage {
 struct WebSocketConnectOptions {
     SmallArray<HttpHeader, 8> headers{};
     String user_agent{};
+    String ca_cert_pem{};
     u32 connect_timeout_ms = 5000;
     u32 read_timeout_ms = 5000;
     usize max_message_bytes = 16u * 1024u * 1024u;
     bool verify_tls_peer = true;
+    bool force_keel_net = false;
     Atomic<bool>* cancel = nullptr;
 
     WebSocketConnectOptions() noexcept = default;
     explicit WebSocketConnectOptions(Allocator* alloc) noexcept
-        : headers(alloc), user_agent(alloc) {}
+        : headers(alloc), user_agent(alloc), ca_cert_pem(alloc) {}
 };
 
 class IWebSocketClient {
@@ -527,6 +538,92 @@ public:
 
     [[nodiscard]] WebSocketState state() const noexcept override;
     [[nodiscard]] FixedString<192> last_error() const noexcept override;
+
+private:
+    struct Impl;
+    Impl* m_impl = nullptr;
+};
+
+// ============================================================================
+// 5. Embeddable HTTP/1.1 + HTTPS Server (backed by keel::net + Native TLS 1.3)
+// ============================================================================
+
+struct HttpServerRequest {
+    HttpMethod method = HttpMethod::Get;
+    String raw_method{};
+    String path{};
+    String query{};
+    SmallArray<HttpHeader, 16> headers{};
+    Array<u8> body{};
+    String remote_addr{};
+    bool is_tls = false;
+
+    HttpServerRequest() noexcept = default;
+    explicit HttpServerRequest(Allocator* alloc) noexcept
+        : raw_method(alloc), path(alloc), query(alloc), headers(alloc), body(alloc), remote_addr(alloc) {}
+
+    [[nodiscard]] StringRef get_header(StringRef name) const noexcept KEEL_LIFETIMEBOUND;
+    [[nodiscard]] StringRef body_as_text() const noexcept KEEL_LIFETIMEBOUND {
+        if (body.empty()) return {};
+        return StringRef(reinterpret_cast<const char*>(body.data()), body.size());
+    }
+};
+
+struct HttpServerResponse {
+    i32 status_code = 200;
+    SmallArray<HttpHeader, 8> headers{};
+    Array<u8> body{};
+
+    HttpServerResponse() noexcept = default;
+    explicit HttpServerResponse(Allocator* alloc) noexcept
+        : headers(alloc), body(alloc) {}
+
+    void set_header(StringRef name, StringRef value);
+    void set_text(StringRef text, StringRef content_type = "text/plain; charset=utf-8");
+    void set_json(StringRef json);
+    void set_bytes(ByteRef data, StringRef content_type = "application/octet-stream");
+};
+
+struct HttpServerConfig {
+    String bind_host{};
+    u16 port = 0;
+    String cert_chain_pem{};
+    String private_key_pem{};
+    u32 max_clients = 32;
+    u32 io_timeout_ms = 10000;
+    usize max_header_bytes = 32u * 1024u;
+    usize max_body_bytes = 16u * 1024u * 1024u;
+    bool keep_alive = true;
+
+    HttpServerConfig() noexcept = default;
+    explicit HttpServerConfig(Allocator* alloc) noexcept
+        : bind_host(alloc), cert_chain_pem(alloc), private_key_pem(alloc) {}
+};
+
+using HttpHandler = Function<void(const HttpServerRequest&, HttpServerResponse&)>;
+
+class HttpServer {
+public:
+    constexpr HttpServer() noexcept = default;
+    ~HttpServer() noexcept { stop(); }
+
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+    HttpServer(HttpServer&& other) noexcept : m_impl(other.m_impl) { other.m_impl = nullptr; }
+    HttpServer& operator=(HttpServer&& other) noexcept;
+
+    [[nodiscard]] static Result<HttpServer> create(
+        const HttpServerConfig& cfg,
+        HttpHandler handler,
+        Allocator* alloc = nullptr
+    );
+
+    [[nodiscard]] Error start();
+    void stop() noexcept;
+
+    [[nodiscard]] bool is_running() const noexcept;
+    [[nodiscard]] u16 port() const noexcept;
+    [[nodiscard]] bool is_tls() const noexcept;
 
 private:
     struct Impl;

@@ -10,7 +10,8 @@
 #include "keel/sync.h"
 #include "keel/time.h"
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(KEEL_FREESTANDING) && !defined(KEEL_HTTP_USE_KEEL_NET)
+#define KEEL_HTTP_BACKEND_WINHTTP 1
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -22,8 +23,19 @@
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten/fetch.h>
 #include <emscripten/websocket.h>
-#elif defined(KEEL_HTTP_HAS_CURL)
+#elif defined(KEEL_HTTP_HAS_CURL) && !defined(KEEL_FREESTANDING) && !defined(KEEL_HTTP_USE_KEEL_NET)
+#define KEEL_HTTP_BACKEND_CURL 1
 #include <curl/curl.h>
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+#define KEEL_HTTP_HAS_KEEL_NET 1
+#include "keel/net/addr.h"
+#include "keel/net/poll.h"
+#include "keel/net/stream.h"
+#include "keel/net/tcp.h"
+#include "keel/net/tls.h"
+#include "keel/thread.h"
 #endif
 
 namespace keel::http {
@@ -382,7 +394,7 @@ constexpr char kBase64Alphabet[64] = {
     return String::from(path.substr(0, last_slash), alloc);
 }
 
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
 class ScopedWinHttpHandle {
 public:
     ScopedWinHttpHandle() noexcept = default;
@@ -1296,13 +1308,16 @@ struct HttpClient::Impl {
     Allocator* alloc = nullptr;
     String default_user_agent;
     CookieJar* default_cookie_jar = nullptr;
+    String ca_cert_pem;
+    bool force_keel_net = false;
 
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     ScopedWinHttpHandle session{};
 
     Impl(StringRef ua, Allocator* a)
         : alloc(a),
-          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)) {
+          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)),
+          ca_cert_pem(a) {
         const WideBuffer w_ua = utf8_to_wide(default_user_agent.as_ref());
         HINTERNET raw_session = nullptr;
 #ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -1341,13 +1356,14 @@ struct HttpClient::Impl {
         }
     }
 
-#elif defined(KEEL_HTTP_HAS_CURL)
+#elif defined(KEEL_HTTP_BACKEND_CURL)
     mutable Mutex pool_mutex{};
     mutable SmallArray<CURL*, 16> handle_pool{};
 
     Impl(StringRef ua, Allocator* a)
         : alloc(a),
-          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)) {
+          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)),
+          ca_cert_pem(a) {
         static OnceFlag s_curl_init_flag;
         call_once(s_curl_init_flag, []() {
             curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -1387,7 +1403,8 @@ struct HttpClient::Impl {
 #else
     Impl(StringRef ua, Allocator* a)
         : alloc(a),
-          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)) {}
+          default_user_agent(String::from(ua.empty() ? StringRef("keel-http/1.0") : ua, a)),
+          ca_cert_pem(a) {}
 #endif
 };
 
@@ -1427,13 +1444,31 @@ CookieJar* HttpClient::cookie_jar() const noexcept {
     return m_impl ? m_impl->default_cookie_jar : nullptr;
 }
 
+void HttpClient::set_ca_cert_pem(StringRef pem) {
+    if (m_impl) m_impl->ca_cert_pem = String::from(pem, m_impl->alloc);
+}
+
+StringRef HttpClient::ca_cert_pem() const noexcept {
+    return m_impl ? m_impl->ca_cert_pem.as_ref() : StringRef{};
+}
+
+void HttpClient::set_force_keel_net(bool enabled) noexcept {
+    if (m_impl) m_impl->force_keel_net = enabled;
+}
+
+bool HttpClient::force_keel_net() const noexcept {
+    return m_impl ? m_impl->force_keel_net : false;
+}
+
 StringRef HttpClient::backend_name() noexcept {
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     return "WinHTTP";
 #elif defined(__EMSCRIPTEN__)
     return "EmscriptenFetch";
-#elif defined(KEEL_HTTP_HAS_CURL)
+#elif defined(KEEL_HTTP_BACKEND_CURL)
     return "libcurl";
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    return "KeelNet";
 #else
     return "OfflineStub";
 #endif
@@ -1484,6 +1519,244 @@ HttpRequest make_verb_request(
 [[nodiscard]] bool is_cancelled(const Atomic<bool>* cancel) noexcept {
     return cancel != nullptr && cancel->load(MemoryOrder::Acquire);
 }
+
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+
+// Compact RFC 3174 SHA-1 helper for WebSocket Sec-WebSocket-Accept (no external crypto dep in keel_http).
+void ws_sha1_compress(u32 state[5], const u8 block[64]) noexcept {
+    auto rotl32 = [](u32 x, u32 n) noexcept -> u32 { return (x << n) | (x >> (32u - n)); };
+    u32 w[80]{};
+    for (usize i = 0u; i < 16u; ++i) {
+        w[i] = (as<u32>(block[i * 4u]) << 24u) | (as<u32>(block[i * 4u + 1u]) << 16u) |
+               (as<u32>(block[i * 4u + 2u]) << 8u) | as<u32>(block[i * 4u + 3u]);
+    }
+    for (usize i = 16u; i < 80u; ++i) {
+        w[i] = rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    }
+    u32 a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+    for (usize i = 0u; i < 80u; ++i) {
+        u32 f = 0u, k = 0u;
+        if (i < 20u) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40u) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+        else if (i < 60u) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+        const u32 tmp = rotl32(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = rotl32(b, 30u); b = a; a = tmp;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+}
+
+void ws_sha1(ByteRef msg, u8 out[20]) noexcept {
+    u32 state[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    u8 buf[64]{};
+    usize buf_len = 0u;
+    usize off = 0u;
+    while (off < msg.size()) {
+        const usize take = keel::min<usize>(64u - buf_len, msg.size() - off);
+        mem_copy(buf + buf_len, msg.data() + off, take);
+        buf_len += take;
+        off += take;
+        if (buf_len == 64u) {
+            ws_sha1_compress(state, buf);
+            buf_len = 0u;
+        }
+    }
+    const u64 bits = as<u64>(msg.size()) * 8u;
+    buf[buf_len++] = 0x80u;
+    if (buf_len > 56u) {
+        while (buf_len < 64u) buf[buf_len++] = 0u;
+        ws_sha1_compress(state, buf);
+        buf_len = 0u;
+    }
+    while (buf_len < 56u) buf[buf_len++] = 0u;
+    for (usize i = 0u; i < 8u; ++i) {
+        buf[56u + i] = as<u8>((bits >> (56u - i * 8u)) & 0xFFu);
+    }
+    ws_sha1_compress(state, buf);
+    for (usize i = 0u; i < 5u; ++i) {
+        out[i * 4u] = as<u8>((state[i] >> 24u) & 0xFFu);
+        out[i * 4u + 1u] = as<u8>((state[i] >> 16u) & 0xFFu);
+        out[i * 4u + 2u] = as<u8>((state[i] >> 8u) & 0xFFu);
+        out[i * 4u + 3u] = as<u8>(state[i] & 0xFFu);
+    }
+}
+
+[[nodiscard]] String ws_compute_accept(StringRef key, Allocator* alloc) {
+    String combined(alloc);
+    combined.append(key);
+    combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    u8 digest[20]{};
+    ws_sha1(ByteRef(reinterpret_cast<const u8*>(combined.data()), combined.size()), digest);
+    return base64_encode(ByteRef(digest, 20u), alloc);
+}
+
+[[nodiscard]] bool is_ipv6_literal(StringRef host) noexcept {
+    return host.find(':') != StringRef::npos;
+}
+
+[[nodiscard]] HttpMethod parse_http_method_str(StringRef m) noexcept {
+    if (equals_ignore_case(m, "GET")) return HttpMethod::Get;
+    if (equals_ignore_case(m, "POST")) return HttpMethod::Post;
+    if (equals_ignore_case(m, "PUT")) return HttpMethod::Put;
+    if (equals_ignore_case(m, "DELETE")) return HttpMethod::Delete;
+    if (equals_ignore_case(m, "HEAD")) return HttpMethod::Head;
+    if (equals_ignore_case(m, "PATCH")) return HttpMethod::Patch;
+    if (equals_ignore_case(m, "OPTIONS")) return HttpMethod::Options;
+    return HttpMethod::Get;
+}
+
+[[nodiscard]] StringRef http_status_reason(i32 code) noexcept {
+    switch (code) {
+    case 100: return "Continue";
+    case 101: return "Switching Protocols";
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 503: return "Service Unavailable";
+    default:  return "OK";
+    }
+}
+
+[[nodiscard]] bool contains_icase(StringRef hay, StringRef needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > hay.size()) return false;
+    for (usize i = 0u; i <= hay.size() - needle.size(); ++i) {
+        if (equals_ignore_case(hay.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool parse_hex_usize(StringRef s, usize& out) noexcept {
+    StringRef t = trim_ascii(s);
+    const usize semi = t.find(';');
+    if (semi != StringRef::npos) t = trim_ascii(t.substr(0u, semi));
+    if (t.empty()) return false;
+    usize val = 0u;
+    for (usize i = 0u; i < t.size(); ++i) {
+        const i32 nib = hex_nibble(t[i]);
+        if (nib < 0) return false;
+        if (val > (Limits<usize>::kMax >> 4u)) return false;
+        val = (val << 4u) | as<usize>(nib);
+    }
+    out = val;
+    return true;
+}
+
+[[nodiscard]] bool read_http_chunked(
+    net::NetStream& stream,
+    net::LineReader& lr,
+    usize max_bytes,
+    usize& bytes_so_far,
+    FunctionRef<bool(ByteRef)> deliver,
+    Error& out_err,
+    bool& out_overflow,
+    bool& out_aborted,
+    Allocator* alloc
+) {
+    String sz_line(alloc);
+    u8 buf[8192];
+    for (;;) {
+        auto lres = lr.read_line(stream, sz_line, 4096u);
+        if (lres.is_err() || !lres.value()) {
+            out_err = lres.is_err() ? lres.error() : Error{ErrorCode::EndOfFile, 0};
+            return false;
+        }
+        usize chunk_len = 0u;
+        if (!parse_hex_usize(sz_line.as_ref(), chunk_len)) {
+            out_err = Error{ErrorCode::InvalidData, 0};
+            return false;
+        }
+        if (chunk_len == 0u) {
+            for (;;) {
+                auto tres = lr.read_line(stream, sz_line, 4096u);
+                if (tres.is_err()) { out_err = tres.error(); return false; }
+                if (!tres.value() || sz_line.empty()) break;
+            }
+            return true;
+        }
+        usize rem = chunk_len;
+        while (rem > 0u) {
+            const usize want = keel::min<usize>(rem, sizeof(buf));
+            auto rr = lr.read_some(stream, MutByteRef(buf, want));
+            if (rr.is_err() || rr.value() == 0u) {
+                out_err = rr.is_err() ? rr.error() : Error{ErrorCode::EndOfFile, 0};
+                return false;
+            }
+            const usize n = rr.value();
+            if (n > max_bytes || bytes_so_far > max_bytes - n) {
+                out_overflow = true;
+                out_err = Error{ErrorCode::Overflow, 0};
+                return false;
+            }
+            bytes_so_far += n;
+            if (!deliver(ByteRef(buf, n))) {
+                out_aborted = true;
+                out_err = Error{ErrorCode::Cancelled, 0};
+                return false;
+            }
+            rem -= n;
+        }
+        auto crlf = lr.read_line(stream, sz_line, 16u);
+        if (crlf.is_err() || !crlf.value()) {
+            out_err = crlf.is_err() ? crlf.error() : Error{ErrorCode::EndOfFile, 0};
+            return false;
+        }
+        if (!sz_line.empty()) {
+            out_err = Error{ErrorCode::InvalidData, 0};
+            return false;
+        }
+    }
+}
+
+[[nodiscard]] bool net_send_ws_frame(net::NetStream& stream, u8 opcode, ByteRef payload) noexcept {
+    u8 mask[4]{};
+    if (os_random_bytes(MutArrayRef<u8>(mask, 4u)).is_err()) return false;
+    u8 hdr[14]{};
+    usize hlen = 0u;
+    hdr[hlen++] = as<u8>(0x80u | (opcode & 0x0Fu));
+    const usize n = payload.size();
+    if (n <= 125u) {
+        hdr[hlen++] = as<u8>(0x80u | n);
+    } else if (n <= 65535u) {
+        hdr[hlen++] = as<u8>(0x80u | 126u);
+        hdr[hlen++] = as<u8>((n >> 8u) & 0xFFu);
+        hdr[hlen++] = as<u8>(n & 0xFFu);
+    } else {
+        hdr[hlen++] = as<u8>(0x80u | 127u);
+        const u64 n64 = as<u64>(n);
+        for (usize i = 0u; i < 8u; ++i) {
+            hdr[hlen++] = as<u8>((n64 >> (56u - i * 8u)) & 0xFFu);
+        }
+    }
+    mem_copy(hdr + hlen, mask, 4u);
+    hlen += 4u;
+    if (stream.write_all(ByteRef(hdr, hlen)).is_err()) return false;
+
+    u8 chunk[4096];
+    usize off = 0u;
+    while (off < n) {
+        const usize take = keel::min<usize>(sizeof(chunk), n - off);
+        for (usize i = 0u; i < take; ++i) {
+            chunk[i] = as<u8>(payload[off + i] ^ mask[(off + i) & 3u]);
+        }
+        if (stream.write_all(ByteRef(chunk, take)).is_err()) return false;
+        off += take;
+    }
+    return true;
+}
+
+#endif // KEEL_HTTP_HAS_KEEL_NET
 
 struct HopResult {
     HttpResponse response{};
@@ -1703,7 +1976,29 @@ Result<HttpResponse, HttpError> IHttpClient::execute(const HttpRequestView& requ
 
 Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequest& request, Allocator* alloc) const {
     auto noop_chunk = [](ByteRef) -> bool { return true; };
-    return execute_streaming(request, noop_chunk, alloc);
+    auto scratch = get_scratch(alloc);
+    SmallArray<HttpHeaderRef, 8> hdr_refs(scratch.allocator());
+    hdr_refs.reserve(request.headers.size());
+    for (usize i = 0; i < request.headers.size(); ++i) {
+        hdr_refs.push_back(HttpHeaderRef(request.headers[i]));
+    }
+    const HttpRequestView view{
+        .url = request.url.as_ref(),
+        .method = request.method,
+        .headers = ArrayRef<HttpHeaderRef>(hdr_refs),
+        .body = ByteRef(request.body),
+        .user_agent = request.user_agent.as_ref(),
+        .connect_timeout_ms = request.connect_timeout_ms,
+        .read_timeout_ms = request.read_timeout_ms,
+        .max_response_bytes = request.max_response_bytes,
+        .follow_redirects = request.follow_redirects,
+        .verify_tls_peer = request.verify_tls_peer,
+        .max_redirects = request.max_redirects,
+        .retry = request.retry,
+        .cookie_jar = request.cookie_jar,
+        .cancel = request.cancel,
+    };
+    return execute_internal(view, noop_chunk, false, alloc);
 }
 
 Result<HttpResponse, HttpError> HttpClient::execute(const HttpRequestView& request, Allocator* alloc) const {
@@ -1827,7 +2122,288 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             return false;
         };
 
-#if defined(_WIN32)
+        auto execute_hop_keel_net = [&]() {
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+            net::TcpOptions tcp_opts{};
+            tcp_opts.connect_timeout_ms = as<u64>(keel::max<u32>(100u, request.connect_timeout_ms));
+            tcp_opts.io_timeout_ms = as<u64>(keel::max<u32>(100u, request.read_timeout_ms));
+            tcp_opts.cancel_flag = request.cancel;
+
+            auto tcp_res = net::TcpStream::connect_host(parsed.host.as_ref(), parsed.port, tcp_opts);
+            if (tcp_res.is_err()) {
+                const Error e = tcp_res.error();
+                hop.err = HttpError{
+                    .code = e.code,
+                    .os_error = e.os_error,
+                    .message = make_fixed_msg("keel::net TCP connect failed")
+                };
+                hop.network_error = (e.code != ErrorCode::Cancelled);
+                hop.aborted = (e.code == ErrorCode::Cancelled);
+                return;
+            }
+            net::NetStream stream(keel::move(tcp_res.value()));
+            if (parsed.is_secure) {
+                StringRef alpn[] = {"http/1.1"};
+                net::TlsClientConfig tcfg{};
+                tcfg.verify_mode = request.verify_tls_peer ? net::TlsVerifyMode::Peer : net::TlsVerifyMode::None;
+                tcfg.min_version = net::TlsVersion::Tls1_2;
+                if (m_impl && !m_impl->ca_cert_pem.empty()) {
+                    tcfg.ca_cert_pem = m_impl->ca_cert_pem.as_ref();
+                }
+                tcfg.alpn_protocols = ArrayRef<StringRef>(alpn, 1u);
+                const Error uerr = stream.upgrade_client(parsed.host.as_ref(), tcfg, nullptr, resp_alloc);
+                if (uerr.is_err()) {
+                    hop.err = HttpError{
+                        .code = uerr.code,
+                        .os_error = uerr.os_error,
+                        .message = make_fixed_msg("keel::net TLS handshake failed")
+                    };
+                    hop.network_error = (uerr.code != ErrorCode::VerificationFailed && uerr.code != ErrorCode::Cancelled);
+                    hop.aborted = (uerr.code == ErrorCode::Cancelled);
+                    return;
+                }
+            }
+
+            String head(salloc);
+            head.append(http_method_to_cstr(method));
+            head.push_back(' ');
+            head.append(parsed.path_and_query.empty() ? StringRef("/") : parsed.path_and_query.as_ref());
+            head.append(" HTTP/1.1\r\nHost: ");
+            const bool v6 = is_ipv6_literal(parsed.host.as_ref());
+            if (v6) head.push_back('[');
+            head.append(parsed.host.as_ref());
+            if (v6) head.push_back(']');
+            const u16 def_port = parsed.is_secure ? 443u : 80u;
+            if (parsed.port != def_port) {
+                head.push_back(':');
+                format_into(head, "{}", as<u32>(parsed.port));
+            }
+            head.append("\r\n");
+
+            bool has_ua = false;
+            bool has_conn = false;
+            bool has_cl = false;
+            for (usize i = 0u; i < headers.size(); ++i) {
+                const auto& h = headers[i];
+                if (h.name.empty() || !is_safe_header_token(h.name.as_ref()) || !is_safe_header_token(h.value.as_ref())) {
+                    continue;
+                }
+                if (equals_ignore_case(h.name.as_ref(), "Host")) continue;
+                if (equals_ignore_case(h.name.as_ref(), "User-Agent")) has_ua = true;
+                if (equals_ignore_case(h.name.as_ref(), "Connection")) has_conn = true;
+                if (equals_ignore_case(h.name.as_ref(), "Content-Length")) has_cl = true;
+                head.append(h.name.as_ref());
+                head.append(": ");
+                head.append(h.value.as_ref());
+                head.append("\r\n");
+            }
+            if (!has_ua) {
+                const StringRef effective_ua = request.user_agent.empty()
+                    ? (m_impl ? m_impl->default_user_agent.as_ref() : StringRef("keel-http/1.0"))
+                    : request.user_agent;
+                if (!effective_ua.empty() && is_safe_header_token(effective_ua)) {
+                    head.append("User-Agent: ");
+                    head.append(effective_ua);
+                    head.append("\r\n");
+                }
+            }
+            if (!has_cl && (!body.empty() || method == HttpMethod::Post || method == HttpMethod::Put || method == HttpMethod::Patch)) {
+                format_into(head, "Content-Length: {}\r\n", as<u64>(body.size()));
+            }
+            if (!has_conn) {
+                head.append("Connection: close\r\n");
+            }
+            head.append("\r\n");
+
+            Error werr = stream.write_all(ByteRef(reinterpret_cast<const u8*>(head.data()), head.size()));
+            if (werr.is_ok() && !body.empty()) {
+                werr = stream.write_all(body);
+            }
+            if (werr.is_err()) {
+                hop.err = HttpError{
+                    .code = werr.code,
+                    .os_error = werr.os_error,
+                    .message = make_fixed_msg("keel::net HTTP write failed")
+                };
+                hop.network_error = (werr.code != ErrorCode::Cancelled);
+                hop.aborted = (werr.code == ErrorCode::Cancelled);
+                return;
+            }
+
+            net::LineReader lr(8192u, salloc);
+            String line(salloc);
+            for (;;) {
+                auto sres = lr.read_line(stream, line, 8192u);
+                if (sres.is_err() || !sres.value()) {
+                    const Error e = sres.is_err() ? sres.error() : Error{ErrorCode::EndOfFile, 0};
+                    hop.err = HttpError{
+                        .code = e.code,
+                        .os_error = e.os_error,
+                        .message = make_fixed_msg("keel::net failed reading HTTP status line")
+                    };
+                    hop.network_error = (e.code != ErrorCode::Cancelled);
+                    hop.aborted = (e.code == ErrorCode::Cancelled);
+                    return;
+                }
+                const usize sp1 = line.as_ref().find(' ');
+                if (sp1 == StringRef::npos) {
+                    hop.err = HttpError{.code = ErrorCode::InvalidData, .message = make_fixed_msg("Malformed HTTP status line")};
+                    return;
+                }
+                StringRef rest = trim_ascii(line.as_ref().substr(sp1 + 1u));
+                const usize sp2 = rest.find(' ');
+                if (sp2 != StringRef::npos) rest = rest.substr(0u, sp2);
+                const auto code_r = parse_i64(rest);
+                if (code_r.is_err()) {
+                    hop.err = HttpError{.code = ErrorCode::InvalidData, .message = make_fixed_msg("Malformed HTTP status code")};
+                    return;
+                }
+                response.status_code = as<i32>(code_r.value());
+                response.headers.clear();
+                response.content_type.clear();
+
+                bool is_chunked = false;
+                bool has_content_len = false;
+                usize content_len = 0u;
+                for (;;) {
+                    auto hres = lr.read_line(stream, line, 16384u);
+                    if (hres.is_err() || !hres.value()) {
+                        const Error e = hres.is_err() ? hres.error() : Error{ErrorCode::EndOfFile, 0};
+                        hop.err = HttpError{.code = e.code, .os_error = e.os_error, .message = make_fixed_msg("keel::net failed reading HTTP headers")};
+                        hop.network_error = true;
+                        return;
+                    }
+                    if (line.empty()) break;
+                    const usize colon = line.as_ref().find(':');
+                    if (colon == StringRef::npos || colon == 0u) continue;
+                    const StringRef hname = trim_ascii(line.as_ref().substr(0u, colon));
+                    const StringRef hval = trim_ascii(line.as_ref().substr(colon + 1u));
+                    if (equals_ignore_case(hname, "Content-Type") && response.content_type.empty()) {
+                        response.content_type = String::from(hval, resp_alloc);
+                    } else if (equals_ignore_case(hname, "Transfer-Encoding") && contains_icase(hval, "chunked")) {
+                        is_chunked = true;
+                    } else if (equals_ignore_case(hname, "Content-Length")) {
+                        const auto clr = parse_u64(hval);
+                        if (clr.is_ok()) {
+                            has_content_len = true;
+                            content_len = as<usize>(clr.value());
+                        }
+                    }
+                    response.headers.push_back(HttpHeader(String::from(hname, resp_alloc), String::from(hval, resp_alloc)));
+                }
+                if (response.status_code >= 100 && response.status_code < 200 && response.status_code != 101) {
+                    continue;
+                }
+
+                const bool skip_body = will_skip_body(response.status_code, response.headers) ||
+                                       method == HttpMethod::Head ||
+                                       response.status_code == 204 ||
+                                       response.status_code == 304;
+                if (skip_body) {
+                    keel::discard(stream.close());
+                    return;
+                }
+
+                auto deliver = [&](ByteRef chunk) -> bool {
+                    if (allow_stream_body) {
+                        return on_chunk(chunk);
+                    }
+                    response.body.append(chunk);
+                    return true;
+                };
+
+                if (is_chunked) {
+                    Error cerr = Error::ok();
+                    if (!read_http_chunked(stream, lr, request.max_response_bytes, response.bytes_received,
+                                           deliver, cerr, hop.overflow, hop.aborted, resp_alloc)) {
+                        response.body.clear();
+                        hop.err = HttpError{
+                            .code = cerr.code,
+                            .os_error = cerr.os_error,
+                            .message = make_fixed_msg(hop.overflow ? "Response exceeded max_response_bytes limit"
+                                                                   : (hop.aborted ? "Aborted by response chunk callback"
+                                                                                  : "keel::net chunked body read failed"))
+                        };
+                        hop.network_error = (!hop.overflow && !hop.aborted && cerr.code != ErrorCode::Cancelled);
+                    }
+                } else if (has_content_len) {
+                    if (content_len > request.max_response_bytes) {
+                        hop.err = HttpError{
+                            .code = ErrorCode::Overflow,
+                            .message = make_fixed_msg("Response exceeded max_response_bytes limit")
+                        };
+                        hop.overflow = true;
+                    } else {
+                        u8 buf[8192];
+                        usize rem = content_len;
+                        while (rem > 0u) {
+                            if (is_cancelled(request.cancel)) {
+                                hop.err = HttpError{.code = ErrorCode::Cancelled, .message = make_fixed_msg("Request cancelled")};
+                                hop.aborted = true;
+                                break;
+                            }
+                            const usize want = keel::min<usize>(rem, sizeof(buf));
+                            auto rr = lr.read_some(stream, MutByteRef(buf, want));
+                            if (rr.is_err() || rr.value() == 0u) {
+                                const Error e = rr.is_err() ? rr.error() : Error{ErrorCode::EndOfFile, 0};
+                                hop.err = HttpError{.code = e.code, .os_error = e.os_error, .message = make_fixed_msg("keel::net body read failed")};
+                                hop.network_error = true;
+                                break;
+                            }
+                            const usize n = rr.value();
+                            response.bytes_received += n;
+                            if (!deliver(ByteRef(buf, n))) {
+                                hop.err = HttpError{.code = ErrorCode::Cancelled, .message = make_fixed_msg("Aborted by response chunk callback")};
+                                hop.aborted = true;
+                                break;
+                            }
+                            rem -= n;
+                        }
+                    }
+                } else {
+                    u8 buf[8192];
+                    for (;;) {
+                        if (is_cancelled(request.cancel)) {
+                            hop.err = HttpError{.code = ErrorCode::Cancelled, .message = make_fixed_msg("Request cancelled")};
+                            hop.aborted = true;
+                            break;
+                        }
+                        auto rr = lr.read_some(stream, MutByteRef(buf, sizeof(buf)));
+                        if (rr.is_err()) {
+                            hop.err = HttpError{.code = rr.error().code, .os_error = rr.error().os_error, .message = make_fixed_msg("keel::net body read failed")};
+                            hop.network_error = true;
+                            break;
+                        }
+                        if (rr.value() == 0u) break;
+                        const usize n = rr.value();
+                        if (n > request.max_response_bytes || response.bytes_received > request.max_response_bytes - n) {
+                            response.body.clear();
+                            hop.err = HttpError{.code = ErrorCode::Overflow, .message = make_fixed_msg("Response exceeded max_response_bytes limit")};
+                            hop.overflow = true;
+                            break;
+                        }
+                        response.bytes_received += n;
+                        if (!deliver(ByteRef(buf, n))) {
+                            hop.err = HttpError{.code = ErrorCode::Cancelled, .message = make_fixed_msg("Aborted by response chunk callback")};
+                            hop.aborted = true;
+                            break;
+                        }
+                    }
+                }
+                keel::discard(stream.close());
+                return;
+            }
+#endif
+        };
+
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+        if (m_impl && (m_impl->force_keel_net || (parsed.is_secure && !m_impl->ca_cert_pem.empty()))) {
+            execute_hop_keel_net();
+            return hop;
+        }
+#endif
+
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
         if (!m_impl || !m_impl->session) {
             hop.err = HttpError{
                 .code = ErrorCode::IoError,
@@ -2132,7 +2708,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         }
         emscripten_fetch_close(fetch);
 
-#elif defined(KEEL_HTTP_HAS_CURL)
+#elif defined(KEEL_HTTP_BACKEND_CURL)
         keel::unused(parsed);
         if (!m_impl) {
             hop.err = HttpError{
@@ -2360,6 +2936,8 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         }
         m_impl->release_handle(curl);
         keel::unused(will_skip_body);
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+        execute_hop_keel_net();
 #else
         keel::unused(parsed, method, headers, body, on_chunk, allow_stream_body, will_skip_body);
         hop.err = HttpError{
@@ -2555,9 +3133,237 @@ struct WebSocketClient::Impl {
 #if defined(__EMSCRIPTEN__)
         , incoming_queue(a)
 #endif
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+        , kn_reader(4096u, a)
+#endif
     {}
 
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    bool using_keel_net = false;
+    net::NetStream kn_stream{};
+    net::LineReader kn_reader;
+
+    void cleanup_keel_net() noexcept {
+        keel::discard(kn_stream.close());
+        kn_reader.clear();
+        using_keel_net = false;
+    }
+
+    [[nodiscard]] Error kn_connect(const ParsedUrl& parsed, const WebSocketConnectOptions& options) {
+        net::TcpOptions tcp_opts{};
+        tcp_opts.connect_timeout_ms = as<u64>(keel::max<u32>(100u, options.connect_timeout_ms));
+        tcp_opts.io_timeout_ms = as<u64>(keel::max<u32>(100u, options.read_timeout_ms));
+        tcp_opts.cancel_flag = options.cancel;
+        auto tcp_res = net::TcpStream::connect_host(parsed.host.as_ref(), parsed.port, tcp_opts);
+        if (tcp_res.is_err()) {
+            LockGuard<Mutex> lk(mutex);
+            state = WebSocketState::Error;
+            last_error = make_fixed_msg("WebSocket TCP connect failed");
+            return tcp_res.error();
+        }
+        net::NetStream stream(keel::move(tcp_res.value()));
+        if (parsed.is_secure) {
+            StringRef alpn[] = {"http/1.1"};
+            net::TlsClientConfig tcfg{};
+            tcfg.verify_mode = options.verify_tls_peer ? net::TlsVerifyMode::Peer : net::TlsVerifyMode::None;
+            tcfg.min_version = net::TlsVersion::Tls1_2;
+            tcfg.alpn_protocols = ArrayRef<StringRef>(alpn, 1u);
+            if (!options.ca_cert_pem.empty()) {
+                tcfg.ca_cert_pem = options.ca_cert_pem.as_ref();
+            }
+            const Error uerr = stream.upgrade_client(parsed.host.as_ref(), tcfg, nullptr, alloc);
+            if (uerr.is_err()) {
+                LockGuard<Mutex> lk(mutex);
+                state = WebSocketState::Error;
+                last_error = make_fixed_msg("WebSocket TLS handshake failed");
+                return uerr;
+            }
+        }
+
+        u8 nonce[16]{};
+        if (os_random_bytes(MutArrayRef<u8>(nonce, 16u)).is_err()) {
+            return Error{ErrorCode::IoError, 0};
+        }
+        const String ws_key = base64_encode(ByteRef(nonce, 16u), alloc);
+        const String expected_accept = ws_compute_accept(ws_key.as_ref(), alloc);
+
+        String req(alloc);
+        req.append("GET ");
+        req.append(parsed.path_and_query.empty() ? StringRef("/") : parsed.path_and_query.as_ref());
+        req.append(" HTTP/1.1\r\nHost: ");
+        const bool v6 = is_ipv6_literal(parsed.host.as_ref());
+        if (v6) req.push_back('[');
+        req.append(parsed.host.as_ref());
+        if (v6) req.push_back(']');
+        if (parsed.port != (parsed.is_secure ? 443u : 80u)) {
+            format_into(req, ":{}", as<u32>(parsed.port));
+        }
+        req.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+        req.append(ws_key.as_ref());
+        req.append("\r\nSec-WebSocket-Version: 13\r\n");
+        if (!options.user_agent.empty() && is_safe_header_token(options.user_agent.as_ref())) {
+            req.append("User-Agent: ");
+            req.append(options.user_agent.as_ref());
+            req.append("\r\n");
+        }
+        for (usize i = 0u; i < options.headers.size(); ++i) {
+            const auto& h = options.headers[i];
+            if (!h.name.empty() && is_safe_header_token(h.name.as_ref()) && is_safe_header_token(h.value.as_ref())) {
+                req.append(h.name.as_ref());
+                req.append(": ");
+                req.append(h.value.as_ref());
+                req.append("\r\n");
+            }
+        }
+        req.append("\r\n");
+        if (const Error werr = stream.write_all(ByteRef(reinterpret_cast<const u8*>(req.data()), req.size())); werr.is_err()) {
+            LockGuard<Mutex> lk(mutex);
+            state = WebSocketState::Error;
+            last_error = make_fixed_msg("WebSocket upgrade write failed");
+            return werr;
+        }
+
+        net::LineReader lr(4096u, alloc);
+        String line(alloc);
+        auto sres = lr.read_line(stream, line, 4096u);
+        if (sres.is_err() || !sres.value() || !line.as_ref().contains(" 101")) {
+            LockGuard<Mutex> lk(mutex);
+            state = WebSocketState::Error;
+            last_error = make_fixed_msg("WebSocket upgrade rejected by server");
+            return sres.is_err() ? sres.error() : Error{ErrorCode::VerificationFailed, 0};
+        }
+        bool accept_ok = false;
+        for (;;) {
+            auto hres = lr.read_line(stream, line, 8192u);
+            if (hres.is_err() || !hres.value()) {
+                LockGuard<Mutex> lk(mutex);
+                state = WebSocketState::Error;
+                last_error = make_fixed_msg("WebSocket upgrade header read failed");
+                return hres.is_err() ? hres.error() : Error{ErrorCode::EndOfFile, 0};
+            }
+            if (line.empty()) break;
+            const usize colon = line.as_ref().find(':');
+            if (colon != StringRef::npos) {
+                const StringRef hn = trim_ascii(line.as_ref().substr(0u, colon));
+                const StringRef hv = trim_ascii(line.as_ref().substr(colon + 1u));
+                if (equals_ignore_case(hn, "Sec-WebSocket-Accept") && hv == expected_accept.as_ref()) {
+                    accept_ok = true;
+                }
+            }
+        }
+        if (!accept_ok) {
+            LockGuard<Mutex> lk(mutex);
+            state = WebSocketState::Error;
+            last_error = make_fixed_msg("Invalid Sec-WebSocket-Accept header");
+            return Error{ErrorCode::VerificationFailed, 0};
+        }
+        {
+            LockGuard<Mutex> lk(mutex);
+            kn_stream = keel::move(stream);
+            kn_reader = keel::move(lr);
+            using_keel_net = true;
+            state = WebSocketState::Connected;
+        }
+        return Error::ok();
+    }
+
+    [[nodiscard]] Error kn_send(u8 opcode, ByteRef payload) {
+        LockGuard<Mutex> lk(mutex);
+        if (state != WebSocketState::Connected || !kn_stream.is_open()) {
+            return Error{ErrorCode::IoError};
+        }
+        if (is_cancelled(cancel)) return Error{ErrorCode::Cancelled};
+        return net_send_ws_frame(kn_stream, opcode, payload) ? Error::ok() : Error{ErrorCode::IoError};
+    }
+
+    [[nodiscard]] Error kn_receive_into(u32 timeout_ms, WebSocketMessage& out_message) {
+        LockGuard<Mutex> lk(mutex);
+        if (state != WebSocketState::Connected || !kn_stream.is_open()) {
+            return Error{ErrorCode::IoError};
+        }
+        if (is_cancelled(cancel)) return Error{ErrorCode::Cancelled};
+        kn_stream.set_io_timeout_ms(as<u64>(timeout_ms > 0u ? timeout_ms : read_timeout_ms));
+        bool have_data_opcode = false;
+        WebSocketFrameType data_type = WebSocketFrameType::Binary;
+        for (;;) {
+            u8 fh[2]{};
+            if (const Error err = kn_reader.read_exact(kn_stream, MutByteRef(fh, 2u)); err.is_err()) {
+                return err;
+            }
+            const bool fin = (fh[0] & 0x80u) != 0u;
+            const u8 opcode = as<u8>(fh[0] & 0x0Fu);
+            const bool masked = (fh[1] & 0x80u) != 0u;
+            u64 plen = as<u64>(fh[1] & 0x7Fu);
+            if (plen == 126u) {
+                u8 ext[2]{};
+                KEEL_TRY(kn_reader.read_exact(kn_stream, MutByteRef(ext, 2u)));
+                plen = (as<u64>(ext[0]) << 8u) | as<u64>(ext[1]);
+            } else if (plen == 127u) {
+                u8 ext[8]{};
+                KEEL_TRY(kn_reader.read_exact(kn_stream, MutByteRef(ext, 8u)));
+                plen = 0u;
+                for (usize i = 0u; i < 8u; ++i) plen = (plen << 8u) | as<u64>(ext[i]);
+            }
+            u8 mask[4]{};
+            if (masked) KEEL_TRY(kn_reader.read_exact(kn_stream, MutByteRef(mask, 4u)));
+            if (plen > as<u64>(max_message_bytes) ||
+                out_message.data.size() + as<usize>(plen) > max_message_bytes) {
+                state = WebSocketState::Error;
+                last_error = make_fixed_msg("WebSocket message exceeded max_message_bytes");
+                return Error{ErrorCode::Overflow};
+            }
+            const usize old_sz = out_message.data.size();
+            const usize add_sz = as<usize>(plen);
+            if (opcode == 0x08u || opcode == 0x09u || opcode == 0x0Au) {
+                Array<u8> ctrl(alloc);
+                ctrl.resize(add_sz);
+                if (add_sz > 0u) KEEL_TRY(kn_reader.read_exact(kn_stream, ctrl.as_mut_ref()));
+                if (masked) for (usize i = 0u; i < add_sz; ++i) ctrl[i] ^= mask[i & 3u];
+                if (opcode == 0x09u) {
+                    keel::discard(net_send_ws_frame(kn_stream, 0x0Au, ctrl.as_ref()));
+                    continue;
+                }
+                if (opcode == 0x0Au) continue;
+                out_message.type = WebSocketFrameType::Close;
+                if (add_sz >= 2u) {
+                    out_message.close_status = as<u16>((as<u16>(ctrl[0]) << 8u) | as<u16>(ctrl[1]));
+                    if (add_sz > 2u) out_message.data.append(ctrl.as_ref().slice(2u));
+                }
+                state = WebSocketState::Disconnected;
+                return Error::ok();
+            }
+            if (opcode == 0x01u || opcode == 0x02u) {
+                data_type = (opcode == 0x01u) ? WebSocketFrameType::Text : WebSocketFrameType::Binary;
+                have_data_opcode = true;
+            }
+            if (add_sz > 0u) {
+                out_message.data.resize(old_sz + add_sz);
+                KEEL_TRY(kn_reader.read_exact(kn_stream, MutByteRef(out_message.data.data() + old_sz, add_sz)));
+                if (masked) for (usize i = 0u; i < add_sz; ++i) out_message.data[old_sz + i] ^= mask[i & 3u];
+            }
+            if (fin && have_data_opcode) {
+                out_message.type = data_type;
+                return Error::ok();
+            }
+        }
+    }
+
+    void kn_close(u16 status_code, StringRef reason) noexcept {
+        LockGuard<Mutex> lk(mutex);
+        if (kn_stream.is_open() && state == WebSocketState::Connected) {
+            const usize rlen = keel::min<usize>(reason.size(), 120u);
+            u8 payload[122]{};
+            payload[0] = as<u8>((status_code >> 8u) & 0xFFu);
+            payload[1] = as<u8>(status_code & 0xFFu);
+            if (rlen > 0u) mem_copy(payload + 2u, reason.data(), rlen);
+            keel::discard(net_send_ws_frame(kn_stream, 0x08u, ByteRef(payload, 2u + rlen)));
+        }
+        cleanup_keel_net();
+        state = WebSocketState::Disconnected;
+    }
+#endif
+
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     ScopedWinHttpHandle h_session{};
     ScopedWinHttpHandle h_connect{};
     ScopedWinHttpHandle h_websocket{};
@@ -2566,6 +3372,9 @@ struct WebSocketClient::Impl {
         h_websocket.reset();
         h_connect.reset();
         h_session.reset();
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+        cleanup_keel_net();
+#endif
     }
 #elif defined(__EMSCRIPTEN__)
     EMSCRIPTEN_WEBSOCKET_T ws_handle = 0;
@@ -2581,7 +3390,7 @@ struct WebSocketClient::Impl {
     ~Impl() {
         cleanup_handles();
     }
-#elif defined(KEEL_HTTP_HAS_CURL)
+#elif defined(KEEL_HTTP_BACKEND_CURL)
     CURL* curl = nullptr;
 
     void cleanup_handles() noexcept {
@@ -2589,6 +3398,17 @@ struct WebSocketClient::Impl {
             curl_easy_cleanup(curl);
             curl = nullptr;
         }
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+        cleanup_keel_net();
+#endif
+    }
+
+    ~Impl() {
+        cleanup_handles();
+    }
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    void cleanup_handles() noexcept {
+        cleanup_keel_net();
     }
 
     ~Impl() {
@@ -2671,7 +3491,13 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         m_impl->cancel = options.cancel;
     }
 
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    if (options.force_keel_net || (parsed_r.value().is_secure && !options.ca_cert_pem.empty())) {
+        return m_impl->kn_connect(parsed_r.value(), options);
+    }
+#endif
+
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     const ParsedUrl& parsed = parsed_r.value();
     const WideBuffer w_ua = utf8_to_wide(options.user_agent.empty() ? StringRef("keel-http/1.0") : options.user_agent.as_ref());
     ScopedWinHttpHandle h_session(WinHttpOpen(
@@ -2879,7 +3705,7 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
     }
     return Error::ok();
 
-#elif defined(KEEL_HTTP_HAS_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
+#elif defined(KEEL_HTTP_BACKEND_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
     CURL* curl = curl_easy_init();
     if (!curl) {
         LockGuard<Mutex> lk(m_impl->mutex);
@@ -2932,6 +3758,8 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
         m_impl->state = WebSocketState::Connected;
     }
     return Error::ok();
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    return m_impl->kn_connect(parsed_r.value(), options);
 #else
     keel::unused(options);
     LockGuard<Mutex> lk(m_impl->mutex);
@@ -2943,7 +3771,16 @@ Error WebSocketClient::connect(StringRef url, const WebSocketConnectOptions& opt
 
 Error WebSocketClient::send_text(StringRef text) {
     if (!m_impl) return Error{ErrorCode::InvalidArgument};
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    {
+        bool is_kn = false;
+        { LockGuard<Mutex> lk(m_impl->mutex); is_kn = m_impl->using_keel_net; }
+        if (is_kn) {
+            return m_impl->kn_send(0x01u, ByteRef(reinterpret_cast<const u8*>(text.data()), text.size()));
+        }
+    }
+#endif
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     HINTERNET h_ws = nullptr;
     {
         LockGuard<Mutex> lk(m_impl->mutex);
@@ -2965,12 +3802,14 @@ Error WebSocketClient::send_text(StringRef text) {
     return emscripten_websocket_send_utf8_text(m_impl->ws_handle, copy.c_str()) == EMSCRIPTEN_RESULT_SUCCESS
         ? Error::ok()
         : Error{ErrorCode::IoError};
-#elif defined(KEEL_HTTP_HAS_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
+#elif defined(KEEL_HTTP_BACKEND_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
     LockGuard<Mutex> lk(m_impl->mutex);
     if (m_impl->state != WebSocketState::Connected || !m_impl->curl) return Error{ErrorCode::IoError};
     usize sent = 0;
     const CURLcode res = curl_ws_send(m_impl->curl, text.data(), text.size(), &sent, 0, CURLWS_TEXT);
     return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    return m_impl->kn_send(0x01u, ByteRef(reinterpret_cast<const u8*>(text.data()), text.size()));
 #else
     keel::unused(text);
     return Error{ErrorCode::NotSupported};
@@ -2979,7 +3818,16 @@ Error WebSocketClient::send_text(StringRef text) {
 
 Error WebSocketClient::send_binary(ByteRef payload) {
     if (!m_impl) return Error{ErrorCode::InvalidArgument};
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    {
+        bool is_kn = false;
+        { LockGuard<Mutex> lk(m_impl->mutex); is_kn = m_impl->using_keel_net; }
+        if (is_kn) {
+            return m_impl->kn_send(0x02u, payload);
+        }
+    }
+#endif
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     HINTERNET h_ws = nullptr;
     {
         LockGuard<Mutex> lk(m_impl->mutex);
@@ -3002,12 +3850,14 @@ Error WebSocketClient::send_binary(ByteRef payload) {
         const_cast<u8*>(payload.data()),
         as<u32>(payload.size())
     ) == EMSCRIPTEN_RESULT_SUCCESS ? Error::ok() : Error{ErrorCode::IoError};
-#elif defined(KEEL_HTTP_HAS_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
+#elif defined(KEEL_HTTP_BACKEND_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
     LockGuard<Mutex> lk(m_impl->mutex);
     if (m_impl->state != WebSocketState::Connected || !m_impl->curl) return Error{ErrorCode::IoError};
     usize sent = 0;
     const CURLcode res = curl_ws_send(m_impl->curl, payload.data(), payload.size(), &sent, 0, CURLWS_BINARY);
     return (res == CURLE_OK) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(res)};
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    return m_impl->kn_send(0x02u, payload);
 #else
     keel::unused(payload);
     return Error{ErrorCode::NotSupported};
@@ -3020,7 +3870,17 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
     out_message.close_status = 1000;
     if (!m_impl) return Error{ErrorCode::InvalidArgument};
 
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    {
+        bool is_kn = false;
+        { LockGuard<Mutex> lk(m_impl->mutex); is_kn = m_impl->using_keel_net; }
+        if (is_kn) {
+            return m_impl->kn_receive_into(timeout_ms, out_message);
+        }
+    }
+#endif
+
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     HINTERNET h_ws = nullptr;
     usize max_bytes = 0;
     const Atomic<bool>* cancel_ptr = nullptr;
@@ -3093,7 +3953,7 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
     m_impl->incoming_queue.pop_front();
     return Error::ok();
 
-#elif defined(KEEL_HTTP_HAS_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
+#elif defined(KEEL_HTTP_BACKEND_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
     const u64 wait_ms = timeout_ms > 0u ? as<u64>(timeout_ms) : [&]() -> u64 {
         LockGuard<Mutex> lk(m_impl->mutex);
         return as<u64>(m_impl->read_timeout_ms);
@@ -3148,6 +4008,8 @@ Error WebSocketClient::receive_into(u32 timeout_ms, WebSocketMessage& out_messag
             return Error::ok();
         }
     }
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    return m_impl->kn_receive_into(timeout_ms, out_message);
 #else
     keel::unused(timeout_ms);
     return Error{ErrorCode::NotSupported};
@@ -3163,7 +4025,17 @@ Result<WebSocketMessage> WebSocketClient::receive(u32 timeout_ms, Allocator* all
 
 void WebSocketClient::close(u16 status_code, StringRef reason) noexcept {
     if (!m_impl) return;
-#if defined(_WIN32)
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+    {
+        bool is_kn = false;
+        { LockGuard<Mutex> lk(m_impl->mutex); is_kn = m_impl->using_keel_net; }
+        if (is_kn) {
+            m_impl->kn_close(status_code, reason);
+            return;
+        }
+    }
+#endif
+#if defined(KEEL_HTTP_BACKEND_WINHTTP)
     HINTERNET h_ws = nullptr;
     {
         LockGuard<Mutex> lk(m_impl->mutex);
@@ -3193,7 +4065,7 @@ void WebSocketClient::close(u16 status_code, StringRef reason) noexcept {
         m_impl->cleanup_handles();
     }
     m_impl->state = WebSocketState::Disconnected;
-#elif defined(KEEL_HTTP_HAS_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
+#elif defined(KEEL_HTTP_BACKEND_CURL) && (LIBCURL_VERSION_NUM >= 0x075600)
     LockGuard<Mutex> lk(m_impl->mutex);
     if (m_impl->curl && m_impl->state == WebSocketState::Connected) {
         usize sent = 0;
@@ -3202,11 +4074,463 @@ void WebSocketClient::close(u16 status_code, StringRef reason) noexcept {
     m_impl->cleanup_handles();
     m_impl->state = WebSocketState::Disconnected;
     keel::unused(status_code, reason);
+#elif defined(KEEL_HTTP_HAS_KEEL_NET)
+    m_impl->kn_close(status_code, reason);
 #else
     keel::unused(status_code, reason);
     LockGuard<Mutex> lk(m_impl->mutex);
     m_impl->state = WebSocketState::Disconnected;
 #endif
 }
+
+// ============================================================================
+// 5. Embeddable HTTP/1.1 + HTTPS Server (backed by keel::net + Native TLS 1.3)
+// ============================================================================
+
+StringRef HttpServerRequest::get_header(StringRef name) const noexcept {
+    for (usize i = 0u; i < headers.size(); ++i) {
+        if (equals_ignore_case(headers[i].name.as_ref(), name)) {
+            return headers[i].value.as_ref();
+        }
+    }
+    return {};
+}
+
+void HttpServerResponse::set_header(StringRef name, StringRef value) {
+    if (name.empty() || !is_safe_header_token(name) || !is_safe_header_token(value)) return;
+    Allocator* a = headers.allocator() ? headers.allocator() : default_allocator();
+    for (usize i = 0u; i < headers.size(); ++i) {
+        if (equals_ignore_case(headers[i].name.as_ref(), name)) {
+            headers[i].value = String::from(value, a);
+            return;
+        }
+    }
+    headers.push_back(HttpHeader(String::from(name, a), String::from(value, a)));
+}
+
+void HttpServerResponse::set_text(StringRef text, StringRef content_type) {
+    set_header("Content-Type", content_type);
+    body.clear();
+    if (!text.empty()) {
+        body.append(ByteRef(reinterpret_cast<const u8*>(text.data()), text.size()));
+    }
+}
+
+void HttpServerResponse::set_json(StringRef json) {
+    set_text(json, "application/json");
+}
+
+void HttpServerResponse::set_bytes(ByteRef data, StringRef content_type) {
+    set_header("Content-Type", content_type);
+    body.clear();
+    if (!data.empty()) {
+        body.append(data);
+    }
+}
+
+#if defined(KEEL_HTTP_HAS_KEEL_NET)
+
+struct HttpServer::Impl {
+    Allocator* alloc = nullptr;
+    HttpHandler handler{};
+    net::TcpListener listener{};
+    net::WakePipe wake{};
+    net::TlsServerContext tls_ctx{};
+    bool use_tls = false;
+    u32 max_clients = 32u;
+    u32 io_timeout_ms = 10000u;
+    usize max_header_bytes = 32u * 1024u;
+    usize max_body_bytes = 16u * 1024u * 1024u;
+    bool keep_alive = true;
+
+    struct WorkerSlot {
+        Thread thread{};
+        Atomic<bool> done{false};
+    };
+
+    Atomic<bool> running{false};
+    Atomic<bool> stop_flag{false};
+    Atomic<u32> active_clients{0u};
+    Thread accept_thread{};
+    Mutex workers_mutex{};
+    Array<WorkerSlot*> workers;
+
+    explicit Impl(Allocator* a) noexcept : alloc(a), workers(a) {}
+
+    void reap_finished_workers_locked() noexcept {
+        usize i = 0u;
+        while (i < workers.size()) {
+            WorkerSlot* slot = workers[i];
+            if (slot->done.load(MemoryOrder::Acquire)) {
+                slot->thread.join();
+                alloc->destroy(slot);
+                const usize last = workers.size() - 1u;
+                if (i != last) workers[i] = workers[last];
+                workers.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void serve_connection(net::TcpStream&& raw_tcp) {
+        raw_tcp.set_io_timeout_ms(as<u64>(io_timeout_ms));
+        raw_tcp.set_cancel_flag(&stop_flag);
+
+        String remote_str(alloc);
+        if (const auto pa = raw_tcp.peer_addr(); pa.is_ok()) {
+            remote_str = String::from(pa.value().to_string().as_ref(), alloc);
+        }
+
+        net::NetStream stream(keel::move(raw_tcp));
+        if (use_tls) {
+            if (stream.upgrade_server(tls_ctx, alloc).is_err()) {
+                return;
+            }
+        }
+
+        net::LineReader lr(8192u, alloc);
+        String line(alloc);
+        while (!stop_flag.load(MemoryOrder::Acquire)) {
+            auto rline = lr.read_line(stream, line, max_header_bytes);
+            if (rline.is_err() || !rline.value()) break;
+            if (line.empty()) continue;
+
+            const usize sp1 = line.as_ref().find(' ');
+            if (sp1 == StringRef::npos) break;
+            const StringRef m_str = line.as_ref().substr(0u, sp1);
+            const StringRef rest = trim_ascii(line.as_ref().substr(sp1 + 1u));
+            const usize sp2 = rest.find(' ');
+            const StringRef target = (sp2 == StringRef::npos) ? rest : rest.substr(0u, sp2);
+
+            HttpServerRequest req(alloc);
+            req.method = parse_http_method_str(m_str);
+            req.raw_method = String::from(m_str, alloc);
+            const usize qpos = target.find('?');
+            if (qpos == StringRef::npos) {
+                req.path = String::from(target, alloc);
+            } else {
+                req.path = String::from(target.substr(0u, qpos), alloc);
+                req.query = String::from(target.substr(qpos + 1u), alloc);
+            }
+            req.remote_addr = remote_str.clone(alloc);
+            req.is_tls = use_tls;
+
+            usize hdr_bytes = line.size();
+            bool has_te = false;
+            bool is_chunked = false;
+            bool has_req_cl = false;
+            usize content_len = 0u;
+            bool expect_continue = false;
+            bool conn_close = !keep_alive;
+            bool bad_req = false;
+            bool bad_framing = false;
+
+            for (;;) {
+                auto hres = lr.read_line(stream, line, max_header_bytes);
+                if (hres.is_err() || !hres.value()) { bad_req = true; break; }
+                if (line.empty()) break;
+                hdr_bytes += line.size();
+                if (hdr_bytes > max_header_bytes) { bad_req = true; break; }
+                const usize colon = line.as_ref().find(':');
+                if (colon == StringRef::npos || colon == 0u) continue;
+                const StringRef hn = trim_ascii(line.as_ref().substr(0u, colon));
+                const StringRef hv = trim_ascii(line.as_ref().substr(colon + 1u));
+                if (equals_ignore_case(hn, "Transfer-Encoding")) {
+                    has_te = true;
+                    if (equals_ignore_case(hv, "chunked")) {
+                        is_chunked = true;
+                    } else {
+                        bad_framing = true;
+                    }
+                } else if (equals_ignore_case(hn, "Content-Length")) {
+                    bool all_digits = !hv.empty();
+                    for (usize di = 0u; di < hv.size(); ++di) {
+                        if (hv[di] < '0' || hv[di] > '9') { all_digits = false; break; }
+                    }
+                    if (!all_digits) {
+                        bad_framing = true;
+                    } else {
+                        const auto clr = parse_u64(hv);
+                        if (clr.is_err() || clr.value() > as<u64>(Limits<usize>::kMax)) {
+                            bad_framing = true;
+                        } else {
+                            const usize new_cl = as<usize>(clr.value());
+                            if (has_req_cl && new_cl != content_len) bad_framing = true;
+                            has_req_cl = true;
+                            content_len = new_cl;
+                        }
+                    }
+                } else if (equals_ignore_case(hn, "Expect") && contains_icase(hv, "100-continue")) {
+                    expect_continue = true;
+                } else if (equals_ignore_case(hn, "Connection")) {
+                    if (contains_icase(hv, "close")) conn_close = true;
+                    else if (contains_icase(hv, "keep-alive") && keep_alive) conn_close = false;
+                }
+                req.headers.push_back(HttpHeader(String::from(hn, alloc), String::from(hv, alloc)));
+            }
+            if (bad_req) break;
+            if (bad_framing || (has_te && has_req_cl)) {
+                // RFC 9112 §6.3: reject ambiguous or malformed framing to prevent request smuggling.
+                keel::discard(stream.write_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                break;
+            }
+
+            if (expect_continue) {
+                keel::discard(stream.write_str("HTTP/1.1 100 Continue\r\n\r\n"));
+            }
+
+            if (is_chunked) {
+                usize got = 0u;
+                Error cerr = Error::ok();
+                bool ovf = false;
+                bool ab = false;
+                auto append_fn = [&](ByteRef chunk) -> bool {
+                    req.body.append(chunk);
+                    return true;
+                };
+                if (!read_http_chunked(stream, lr, max_body_bytes, got, append_fn, cerr, ovf, ab, alloc)) {
+                    if (ovf) {
+                        keel::discard(stream.write_str("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                    } else {
+                        keel::discard(stream.write_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                    }
+                    break;
+                }
+            } else if (content_len > 0u) {
+                if (content_len > max_body_bytes) {
+                    keel::discard(stream.write_str("HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                    break;
+                }
+                req.body.resize(content_len);
+                if (lr.read_exact(stream, req.body.as_mut_ref()).is_err()) break;
+            }
+
+            HttpServerResponse resp(alloc);
+            if (handler) {
+                handler(req, resp);
+            } else {
+                resp.status_code = 404;
+            }
+
+            String out(alloc);
+            format_into(out, "HTTP/1.1 {} {}\r\n", resp.status_code, http_status_reason(resp.status_code));
+            bool has_cl = false;
+            bool has_conn = false;
+            for (usize i = 0u; i < resp.headers.size(); ++i) {
+                const auto& h = resp.headers[i];
+                if (h.name.empty() || !is_safe_header_token(h.name.as_ref()) || !is_safe_header_token(h.value.as_ref())) {
+                    continue;
+                }
+                if (equals_ignore_case(h.name.as_ref(), "Content-Length")) has_cl = true;
+                if (equals_ignore_case(h.name.as_ref(), "Connection")) has_conn = true;
+                out.append(h.name.as_ref());
+                out.append(": ");
+                out.append(h.value.as_ref());
+                out.append("\r\n");
+            }
+            if (!has_cl) format_into(out, "Content-Length: {}\r\n", as<u64>(resp.body.size()));
+            if (!has_conn) out.append(conn_close ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
+            out.append("\r\n");
+
+            if (stream.write_all(ByteRef(reinterpret_cast<const u8*>(out.data()), out.size())).is_err()) break;
+            if (req.method != HttpMethod::Head && !resp.body.empty()) {
+                if (stream.write_all(resp.body.as_ref()).is_err()) break;
+            }
+            if (conn_close) break;
+        }
+        keel::discard(stream.close());
+    }
+
+    void accept_loop() {
+        while (!stop_flag.load(MemoryOrder::Acquire)) {
+            auto ares = listener.accept(500u, &wake);
+            if (ares.is_err()) {
+                if (stop_flag.load(MemoryOrder::Acquire)) break;
+                if (ares.error().code == ErrorCode::TimedOut || ares.error().code == ErrorCode::Cancelled) {
+                    wake.drain();
+                    continue;
+                }
+                continue;
+            }
+            if (active_clients.load(MemoryOrder::Acquire) >= max_clients) {
+                keel::discard(ares.value().close());
+                continue;
+            }
+            net::TcpStream client = keel::move(ares.value());
+            active_clients.fetch_add(1u, MemoryOrder::AcqRel);
+            WorkerSlot* slot = alloc->create<WorkerSlot>();
+            if (!slot) {
+                keel::discard(client.close());
+                active_clients.fetch_sub(1u, MemoryOrder::AcqRel);
+                continue;
+            }
+            {
+                LockGuard<Mutex> lk(workers_mutex);
+                reap_finished_workers_locked();
+                workers.reserve(workers.size() + 1u);
+                auto tr = Thread::spawn([this, slot, c = keel::move(client)]() mutable {
+                    serve_connection(keel::move(c));
+                    active_clients.fetch_sub(1u, MemoryOrder::AcqRel);
+                    slot->done.store(true, MemoryOrder::Release);
+                });
+                if (tr.is_ok()) {
+                    slot->thread = keel::move(tr.value());
+                    workers.push_back(slot);
+                } else {
+                    alloc->destroy(slot);
+                    active_clients.fetch_sub(1u, MemoryOrder::AcqRel);
+                }
+            }
+        }
+    }
+};
+
+HttpServer& HttpServer::operator=(HttpServer&& other) noexcept {
+    if (this != &other) {
+        stop();
+        m_impl = other.m_impl;
+        other.m_impl = nullptr;
+    }
+    return *this;
+}
+
+Result<HttpServer> HttpServer::create(const HttpServerConfig& cfg, HttpHandler handler, Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+    auto* impl = a->create<Impl>(a);
+    impl->handler = keel::move(handler);
+    impl->max_clients = (cfg.max_clients > 0u) ? cfg.max_clients : 32u;
+    impl->io_timeout_ms = (cfg.io_timeout_ms > 0u) ? cfg.io_timeout_ms : 10000u;
+    impl->max_header_bytes = (cfg.max_header_bytes > 0u) ? cfg.max_header_bytes : 32u * 1024u;
+    impl->max_body_bytes = (cfg.max_body_bytes > 0u) ? cfg.max_body_bytes : 16u * 1024u * 1024u;
+    impl->keep_alive = cfg.keep_alive;
+
+    if (!cfg.cert_chain_pem.empty() || !cfg.private_key_pem.empty()) {
+        StringRef alpn[] = {"http/1.1"};
+        net::TlsServerConfig scfg{};
+        scfg.min_version = net::TlsVersion::Tls1_2;
+        scfg.cert_chain_pem = cfg.cert_chain_pem.as_ref();
+        scfg.private_key_pem = cfg.private_key_pem.as_ref();
+        scfg.alpn_protocols = ArrayRef<StringRef>(alpn, 1u);
+        auto tctx = net::TlsServerContext::create(scfg, a);
+        if (tctx.is_err()) {
+            a->destroy(impl);
+            return tctx.error();
+        }
+        impl->tls_ctx = keel::move(tctx.value());
+        impl->use_tls = true;
+    }
+
+    const StringRef bind_h = cfg.bind_host.empty() ? StringRef("127.0.0.1") : cfg.bind_host.as_ref();
+    auto ip_r = net::IpAddr::parse(bind_h);
+    net::SocketAddr bind_addr{};
+    if (ip_r.is_ok()) {
+        bind_addr = net::SocketAddr(ip_r.value(), cfg.port);
+    } else {
+        auto res = net::resolve_host(bind_h, cfg.port, net::ResolveFamily::Ipv4Only, a);
+        if (res.is_err() || res.value().empty()) {
+            a->destroy(impl);
+            return res.is_err() ? res.error() : Error{ErrorCode::NotFound, 0};
+        }
+        bind_addr = res.value()[0];
+    }
+
+    auto lres = net::TcpListener::bind(bind_addr);
+    if (lres.is_err()) {
+        a->destroy(impl);
+        return lres.error();
+    }
+    impl->listener = keel::move(lres.value());
+
+    auto wres = net::WakePipe::create();
+    if (wres.is_err()) {
+        a->destroy(impl);
+        return wres.error();
+    }
+    impl->wake = keel::move(wres.value());
+
+    HttpServer srv{};
+    srv.m_impl = impl;
+    return srv;
+}
+
+Error HttpServer::start() {
+    if (!m_impl) return Error{ErrorCode::InvalidArgument};
+    if (m_impl->running.load(MemoryOrder::Acquire)) return Error::ok();
+    m_impl->stop_flag.store(false, MemoryOrder::Release);
+    m_impl->running.store(true, MemoryOrder::Release);
+    Impl* impl = m_impl;
+    auto tr = Thread::spawn([impl]() { impl->accept_loop(); });
+    if (tr.is_err()) {
+        m_impl->running.store(false, MemoryOrder::Release);
+        return tr.error();
+    }
+    m_impl->accept_thread = keel::move(tr.value());
+    return Error::ok();
+}
+
+void HttpServer::stop() noexcept {
+    if (!m_impl) return;
+    Allocator* a = m_impl->alloc;
+    if (m_impl->running.load(MemoryOrder::Acquire)) {
+        m_impl->stop_flag.store(true, MemoryOrder::Release);
+        keel::discard(m_impl->wake.notify());
+        m_impl->accept_thread.join();
+        Array<Impl::WorkerSlot*> to_join(a);
+        {
+            LockGuard<Mutex> lk(m_impl->workers_mutex);
+            to_join = keel::move(m_impl->workers);
+        }
+        for (usize i = 0u; i < to_join.size(); ++i) {
+            to_join[i]->thread.join();
+            a->destroy(to_join[i]);
+        }
+        m_impl->running.store(false, MemoryOrder::Release);
+    }
+    keel::discard(m_impl->listener.close());
+    a->destroy(m_impl);
+    m_impl = nullptr;
+}
+
+bool HttpServer::is_running() const noexcept {
+    return m_impl && m_impl->running.load(MemoryOrder::Acquire);
+}
+
+u16 HttpServer::port() const noexcept {
+    if (!m_impl) return 0u;
+    const auto la = m_impl->listener.local_addr();
+    return la.is_ok() ? la.value().port : 0u;
+}
+
+bool HttpServer::is_tls() const noexcept {
+    return m_impl && m_impl->use_tls;
+}
+
+#else
+
+struct HttpServer::Impl {
+    Allocator* alloc = nullptr;
+};
+
+HttpServer& HttpServer::operator=(HttpServer&& other) noexcept {
+    if (this != &other) {
+        stop();
+        m_impl = other.m_impl;
+        other.m_impl = nullptr;
+    }
+    return *this;
+}
+
+Result<HttpServer> HttpServer::create(const HttpServerConfig&, HttpHandler, Allocator*) {
+    return Error{ErrorCode::NotSupported, 0};
+}
+
+Error HttpServer::start() { return Error{ErrorCode::NotSupported, 0}; }
+void HttpServer::stop() noexcept { m_impl = nullptr; }
+bool HttpServer::is_running() const noexcept { return false; }
+u16 HttpServer::port() const noexcept { return 0u; }
+bool HttpServer::is_tls() const noexcept { return false; }
+
+#endif // KEEL_HTTP_HAS_KEEL_NET
 
 } // namespace keel::http
