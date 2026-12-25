@@ -2122,7 +2122,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
             return false;
         };
 
-        auto execute_hop_keel_net = [&]() {
+        [[maybe_unused]] auto execute_hop_keel_net = [&]() {
 #if defined(KEEL_HTTP_HAS_KEEL_NET)
             net::TcpOptions tcp_opts{};
             tcp_opts.connect_timeout_ms = as<u64>(keel::max<u32>(100u, request.connect_timeout_ms));
