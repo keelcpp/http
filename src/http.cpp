@@ -2640,7 +2640,7 @@ Result<HttpResponse, HttpError> HttpClient::execute_internal(
         const usize m_len = keel::min<usize>(m_str.size(), sizeof(attr.requestMethod) - 1u);
         mem_copy(attr.requestMethod, m_str.data(), m_len);
         attr.requestMethod[m_len] = '\0';
-        attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_SYNCHRONOUS;
+        attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_SYNCHRONOUS | EMSCRIPTEN_FETCH_REPLACE;
         attr.timeoutMSecs = keel::max<u32>(request.connect_timeout_ms, request.read_timeout_ms);
 
         SmallArray<const char*, 18> header_kvs;
